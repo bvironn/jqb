@@ -1,0 +1,249 @@
+/// The builtins jq defines in its own language, from `src/builtin.jq` of jq 1.8.2.
+/// See NOTICE.md for the license. Each is parsed only when a program uses it.
+/// Those in [[FAST]] run only while a path is being recorded, where every step of theirs shows.
+namespace jqb.filter
+
+pub struct Builtin {
+    pub name: str,
+    pub arity: u64,
+    pub source: str,
+}
+
+pub const BUILTINS: [Builtin; 106] = [
+    Builtin { name: "add", arity: 0, source: r##"def add: add(.[]);"## },
+    Builtin { name: "join", arity: 1, source: r##"def join($x): reduce .[] as $i (null;
+            (if .==null then "" else .+$x end) +
+            ($i | if type=="boolean" or type=="number" then tostring else .//"" end)
+        ) // "";"## },
+    Builtin { name: "ascii_downcase", arity: 0, source: r##"def ascii_downcase:
+  explode | map( if 65 <= . and . <= 90 then . + 32  else . end) | implode;"## },
+    Builtin { name: "ascii_upcase", arity: 0, source: r##"def ascii_upcase:
+  explode | map( if 97 <= . and . <= 122 then . - 32  else . end) | implode;"## },
+    Builtin { name: "to_entries", arity: 0, source: r##"def to_entries: [keys_unsorted[] as $k | {key: $k, value: .[$k]}];"## },
+    Builtin { name: "from_entries", arity: 0, source: r##"def from_entries: map({ (.key // .Key // .name // .Name):
+  if has("value") then .value else .Value end }) | add // {};"## },
+    Builtin { name: "halt_error", arity: 0, source: r##"def halt_error: halt_error(5);"## },
+    Builtin { name: "error", arity: 1, source: r##"def error(msg): msg|error;"## },
+    Builtin { name: "map", arity: 1, source: r##"def map(f): [.[] | f];"## },
+    Builtin { name: "select", arity: 1, source: r##"def select(f): if f then . else empty end;"## },
+    Builtin { name: "sort_by", arity: 1, source: r##"def sort_by(f): _sort_by_impl(map([f]));"## },
+    Builtin { name: "group_by", arity: 1, source: r##"def group_by(f): _group_by_impl(map([f]));"## },
+    Builtin { name: "unique_by", arity: 1, source: r##"def unique_by(f): _unique_by_impl(map([f]));"## },
+    Builtin { name: "max_by", arity: 1, source: r##"def max_by(f): _max_by_impl(map([f]));"## },
+    Builtin { name: "min_by", arity: 1, source: r##"def min_by(f): _min_by_impl(map([f]));"## },
+    Builtin { name: "add", arity: 1, source: r##"def add(f): reduce f as $x (null; . + $x);"## },
+    Builtin { name: "del", arity: 1, source: r##"def del(f): delpaths([path(f)]);"## },
+    Builtin { name: "abs", arity: 0, source: r##"def abs: if . < 0 then - . else . end;"## },
+    Builtin { name: "_assign", arity: 2, source: r##"def _assign(paths; $value): reduce path(paths) as $p (.; setpath($p; $value));"## },
+    Builtin { name: "_modify", arity: 2, source: r##"def _modify(paths; update):
+    reduce path(paths) as $p ([., []];
+        . as $dot
+      | null
+      | label $out
+      | ($dot[0] | getpath($p)) as $v
+      | (
+          (   $$$$v
+            | update
+            | (., break $out) as $v
+            | $$$$dot
+            | setpath([0] + $p; $v)
+          ),
+          (
+              $$$$dot
+            | setpath([1, (.[1] | length)]; $p)
+          )
+        )
+    ) | . as $dot | $dot[0] | delpaths($dot[1]);"## },
+    Builtin { name: "map_values", arity: 1, source: r##"def map_values(f): .[] |= f;"## },
+    Builtin { name: "recurse", arity: 1, source: r##"def recurse(f): def r: ., (f | r); r;"## },
+    Builtin { name: "recurse", arity: 2, source: r##"def recurse(f; cond): def r: ., (f | select(cond) | r); r;"## },
+    Builtin { name: "recurse", arity: 0, source: r##"def recurse: recurse(.[]?);"## },
+    Builtin { name: "with_entries", arity: 1, source: r##"def with_entries(f): to_entries | map(f) | from_entries;"## },
+    Builtin { name: "reverse", arity: 0, source: r##"def reverse: [.[length - 1 - range(0;length)]];"## },
+    Builtin { name: "indices", arity: 1, source: r##"def indices($i): if type == "array" and ($i|type) == "array" then .[$i]
+  elif type == "array" then .[[$i]]
+  elif type == "string" and ($i|type) == "string" then _strindices($i)
+  else .[$i] end;"## },
+    Builtin { name: "index", arity: 1, source: r##"def index($i):   indices($i) | .[0];"## },
+    Builtin { name: "rindex", arity: 1, source: r##"def rindex($i):  indices($i) | .[-1:][0];"## },
+    Builtin { name: "paths", arity: 0, source: r##"def paths: path(recurse)|select(length > 0);"## },
+    Builtin { name: "paths", arity: 1, source: r##"def paths(node_filter): path(recurse|select(node_filter))|select(length > 0);"## },
+    Builtin { name: "isfinite", arity: 0, source: r##"def isfinite: type == "number" and (isinfinite | not);"## },
+    Builtin { name: "arrays", arity: 0, source: r##"def arrays: select(type == "array");"## },
+    Builtin { name: "objects", arity: 0, source: r##"def objects: select(type == "object");"## },
+    Builtin { name: "iterables", arity: 0, source: r##"def iterables: select(type|. == "array" or . == "object");"## },
+    Builtin { name: "booleans", arity: 0, source: r##"def booleans: select(type == "boolean");"## },
+    Builtin { name: "numbers", arity: 0, source: r##"def numbers: select(type == "number");"## },
+    Builtin { name: "normals", arity: 0, source: r##"def normals: select(isnormal);"## },
+    Builtin { name: "finites", arity: 0, source: r##"def finites: select(isfinite);"## },
+    Builtin { name: "strings", arity: 0, source: r##"def strings: select(type == "string");"## },
+    Builtin { name: "nulls", arity: 0, source: r##"def nulls: select(. == null);"## },
+    Builtin { name: "values", arity: 0, source: r##"def values: select(. != null);"## },
+    Builtin { name: "scalars", arity: 0, source: r##"def scalars: select(type|. != "array" and . != "object");"## },
+    Builtin { name: "_flatten", arity: 1, source: r##"def _flatten($x): reduce .[] as $i ([]; if $i | type == "array" and $x != 0 then . + ($i | _flatten($x-1)) else . + [$i] end);"## },
+    Builtin { name: "flatten", arity: 1, source: r##"def flatten($x): if $x < 0 then error("flatten depth must not be negative") else _flatten($x) end;"## },
+    Builtin { name: "flatten", arity: 0, source: r##"def flatten: _flatten(-1);"## },
+    Builtin { name: "range", arity: 1, source: r##"def range($x): range(0;$x);"## },
+    Builtin { name: "fromdateiso8601", arity: 0, source: r##"def fromdateiso8601: strptime("%Y-%m-%dT%H:%M:%SZ")|mktime;"## },
+    Builtin { name: "todateiso8601", arity: 0, source: r##"def todateiso8601: strftime("%Y-%m-%dT%H:%M:%SZ");"## },
+    Builtin { name: "fromdate", arity: 0, source: r##"def fromdate: fromdateiso8601;"## },
+    Builtin { name: "todate", arity: 0, source: r##"def todate: todateiso8601;"## },
+    Builtin { name: "ltrimstr", arity: 1, source: r##"def ltrimstr($left): if startswith($left) then .[$left | length:] end;"## },
+    Builtin { name: "rtrimstr", arity: 1, source: r##"def rtrimstr($right): if endswith($right) then .[:length - ($right | length)] end;"## },
+    Builtin { name: "trimstr", arity: 1, source: r##"def trimstr($val): ltrimstr($val) | rtrimstr($val);"## },
+    Builtin { name: "match", arity: 2, source: r##"def match(re; mode): _match_impl(re; mode; false)|.[];"## },
+    Builtin { name: "match", arity: 1, source: r##"def match($val): ($val|type) as $vt | if $vt == "string" then match($val; null)
+   elif $vt == "array" and ($val | length) > 1 then match($val[0]; $val[1])
+   elif $vt == "array" and ($val | length) > 0 then match($val[0]; null)
+   else error( $vt + " not a string or array") end;"## },
+    Builtin { name: "test", arity: 2, source: r##"def test(re; mode): _match_impl(re; mode; true);"## },
+    Builtin { name: "test", arity: 1, source: r##"def test($val): ($val|type) as $vt | if $vt == "string" then test($val; null)
+   elif $vt == "array" and ($val | length) > 1 then test($val[0]; $val[1])
+   elif $vt == "array" and ($val | length) > 0 then test($val[0]; null)
+   else error( $vt + " not a string or array") end;"## },
+    Builtin { name: "capture", arity: 2, source: r##"def capture(re; mods): match(re; mods) | reduce ( .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair ({}; . + $pair);"## },
+    Builtin { name: "capture", arity: 1, source: r##"def capture($val): ($val|type) as $vt | if $vt == "string" then capture($val; null)
+   elif $vt == "array" and ($val | length) > 1 then capture($val[0]; $val[1])
+   elif $vt == "array" and ($val | length) > 0 then capture($val[0]; null)
+   else error( $vt + " not a string or array") end;"## },
+    Builtin { name: "scan", arity: 2, source: r##"def scan($re; $flags):
+  match($re; "g" + $flags)
+    | if (.captures|length > 0)
+      then [ .captures | .[] | .string ]
+      else .string
+      end;"## },
+    Builtin { name: "scan", arity: 1, source: r##"def scan($re): scan($re; null);"## },
+    Builtin { name: "splits", arity: 2, source: r##"def splits($re; $flags):
+  .[foreach (match($re; $flags+"g"), null) as {$offset, $length}
+      (null; {start: .next, end: $offset, next: ($offset+$length)})];"## },
+    Builtin { name: "splits", arity: 1, source: r##"def splits($re): splits($re; null);"## },
+    Builtin { name: "split", arity: 2, source: r##"def split($re; $flags): [ splits($re; $flags) ];"## },
+    Builtin { name: "sub", arity: 3, source: r##"def sub($re; s; $flags):
+   . as $in
+   | (reduce match($re; $flags) as $edit
+        ({result: [], previous: 0};
+            $in[ .previous: ($edit | .offset) ] as $gap
+            | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair
+                 ({}; . + $pair) | s ] as $inserts
+            | reduce range(0; $inserts|length) as $ix (.; .result[$ix] += $gap + $inserts[$ix])
+            | .previous = ($edit | .offset + .length ) )
+          | .result[] + $in[.previous:] )
+      // $in;"## },
+    Builtin { name: "sub", arity: 2, source: r##"def sub($re; s): sub($re; s; "");"## },
+    Builtin { name: "gsub", arity: 3, source: r##"def gsub($re; s; flags): sub($re; s; flags + "g");"## },
+    Builtin { name: "gsub", arity: 2, source: r##"def gsub($re; s): sub($re; s; "g");"## },
+    Builtin { name: "while", arity: 2, source: r##"def while(cond; update):
+     def _while:
+         if cond then ., (update | _while) else empty end;
+     _while;"## },
+    Builtin { name: "until", arity: 2, source: r##"def until(cond; next):
+     def _until:
+         if cond then . else (next|_until) end;
+     _until;"## },
+    Builtin { name: "limit", arity: 2, source: r##"def limit($n; expr):
+  if $n > 0 then label $out | foreach expr as $item ($n; . - 1; $item, if . <= 0 then break $out else empty end)
+  elif $n == 0 then empty
+  else error("limit doesn't support negative count") end;"## },
+    Builtin { name: "skip", arity: 2, source: r##"def skip($n; expr):
+  if $n > 0 then foreach expr as $item ($n; . - 1; if . < 0 then $item else empty end)
+  elif $n == 0 then expr
+  else error("skip doesn't support negative count") end;"## },
+    Builtin { name: "range", arity: 3, source: r##"def range($init; $upto; $by):
+    if $by > 0 then $init|while(. < $upto; . + $by)
+  elif $by < 0 then $init|while(. > $upto; . + $by)
+  else empty end;"## },
+    Builtin { name: "first", arity: 1, source: r##"def first(g): label $out | g | ., break $out;"## },
+    Builtin { name: "isempty", arity: 1, source: r##"def isempty(g): first((g|false), true);"## },
+    Builtin { name: "all", arity: 2, source: r##"def all(generator; condition): isempty(generator|condition and empty);"## },
+    Builtin { name: "any", arity: 2, source: r##"def any(generator; condition): isempty(generator|condition or empty)|not;"## },
+    Builtin { name: "all", arity: 1, source: r##"def all(condition): all(.[]; condition);"## },
+    Builtin { name: "any", arity: 1, source: r##"def any(condition): any(.[]; condition);"## },
+    Builtin { name: "all", arity: 0, source: r##"def all: all(.[]; .);"## },
+    Builtin { name: "any", arity: 0, source: r##"def any: any(.[]; .);"## },
+    Builtin { name: "nth", arity: 2, source: r##"def nth($n; g):
+  if $n < 0 then error("nth doesn't support negative indices")
+  else first(skip($n; g)) end;"## },
+    Builtin { name: "first", arity: 0, source: r##"def first: .[0];"## },
+    Builtin { name: "last", arity: 0, source: r##"def last: .[-1];"## },
+    Builtin { name: "nth", arity: 1, source: r##"def nth($n): .[$n];"## },
+    Builtin { name: "combinations", arity: 0, source: r##"def combinations:
+    if length == 0 then [] else
+        .[0][] as $x
+          | (.[1:] | combinations) as $y
+          | [$x] + $y
+    end;"## },
+    Builtin { name: "combinations", arity: 1, source: r##"def combinations(n):
+    . as $dot
+      | [range(n) | $dot]
+      | combinations;"## },
+    Builtin { name: "transpose", arity: 0, source: r##"def transpose: [range(0; map(length)|max // 0) as $i | [.[][$i]]];"## },
+    Builtin { name: "in", arity: 1, source: r##"def in(xs): . as $x | xs | has($x);"## },
+    Builtin { name: "inside", arity: 1, source: r##"def inside(xs): . as $x | xs | contains($x);"## },
+    Builtin { name: "repeat", arity: 1, source: r##"def repeat(exp):
+     def _repeat:
+         exp, _repeat;
+     _repeat;"## },
+    Builtin { name: "inputs", arity: 0, source: r##"def inputs: try repeat(input) catch if .=="break" then empty else error end;"## },
+    Builtin { name: "truncate_stream", arity: 1, source: r##"def truncate_stream(stream):
+  . as $n | null | stream | . as $input | if (.[0]|length) > $n then setpath([0];$input[0][$n:]) else empty end;"## },
+    Builtin { name: "fromstream", arity: 1, source: r##"def fromstream(i): {x: null, e: false} as $init |
+  foreach i as $i ($init
+  ; if .e then $init else . end
+  | if $i|length == 2
+    then setpath(["e"]; $i[0]|length==0) | setpath(["x"]+$i[0]; $i[1])
+    else setpath(["e"]; $i[0]|length==1) end
+  ; if .e then .x else empty end);"## },
+    Builtin { name: "tostream", arity: 0, source: r##"def tostream:
+  path(def r: (.[]?|r), .; r) as $p |
+  getpath($p) |
+  reduce path(.[]?) as $q ([$p, .]; [$p+$q]);"## },
+    Builtin { name: "walk", arity: 1, source: r##"def walk(f):
+  def w:
+    if type == "object"
+    then map_values(w)
+    elif type == "array" then map(w)
+    else .
+    end
+    | f;
+  w;"## },
+    Builtin { name: "pick", arity: 1, source: r##"def pick(pathexps):
+  . as $in
+  | reduce path(pathexps) as $a (null;
+      setpath($a; $in|getpath($a)) );"## },
+    Builtin { name: "debug", arity: 1, source: r##"def debug(msgs): (msgs | debug | empty), .;"## },
+    Builtin { name: "INDEX", arity: 2, source: r##"def INDEX(stream; idx_expr):
+  reduce stream as $row ({}; .[$row|idx_expr|tostring] = $row);"## },
+    Builtin { name: "INDEX", arity: 1, source: r##"def INDEX(idx_expr): INDEX(.[]; idx_expr);"## },
+    Builtin { name: "JOIN", arity: 2, source: r##"def JOIN($idx; idx_expr):
+  [.[] | [., $idx[idx_expr]]];"## },
+    Builtin { name: "JOIN", arity: 3, source: r##"def JOIN($idx; stream; idx_expr):
+  stream | [., $idx[idx_expr]];"## },
+    Builtin { name: "JOIN", arity: 4, source: r##"def JOIN($idx; stream; idx_expr; join_expr):
+  stream | [., $idx[idx_expr]] | join_expr;"## },
+    Builtin { name: "IN", arity: 1, source: r##"def IN(s): any(s == .; .);"## },
+    Builtin { name: "IN", arity: 2, source: r##"def IN(src; s): any(src == s; .);"## },
+]
+
+/// What `builtins` lists, in jq's order.
+pub const LISTED: [str; 20] = [
+    "have_literal_numbers/0 have_decnum/0 input_line_number/0 input_filename/0 now/0 localtime/0 gmtime/0 mktime/0",
+    "strflocaltime/1 strftime/1 strptime/1 stderr/0 debug/0 input/0 modulemeta/0 get_jq_origin/0 get_prog_origin/0",
+    "get_search_list/0 halt_error/1 halt/0 env/0 format/1 error/0 max/0 min/0 bsearch/1 unique/0 sort/0 nan/0",
+    "infinite/0 isnormal/0 isnan/0 isinfinite/0 type/0 utf8bytelength/0 length/0 contains/1 has/1 delpaths/1",
+    "getpath/1 setpath/2 rtrim/0 ltrim/0 trim/0 implode/0 explode/0 split/1 endswith/1 startswith/1 keys_unsorted/0",
+    "keys/0 tostring/0 toboolean/0 tonumber/0 fromjson/0 tojson/0 lgamma_r/0 frexp/0 modf/0 ldexp/2 trunc/0",
+    "significand/0 scalbln/2 scalb/2 round/0 rint/0 nexttoward/2 nextafter/2 nearbyint/0 logb/0 log1p/0 lgamma/0",
+    "gamma/0 fmod/2 fmin/2 fmax/2 fma/3 fdim/2 fabs/0 expm1/0 exp10/0 erfc/0 erf/0 drem/2 copysign/2 ceil/0 yn/2 jn/2",
+    "y1/0 y0/0 tgamma/0 tanh/0 tan/0 sqrt/0 sinh/0 sin/0 remainder/2 pow/2 log2/0 log10/0 log/0 j1/0 j0/0 hypot/2",
+    "floor/0 exp2/0 exp/0 cosh/0 cos/0 cbrt/0 atanh/0 atan2/2 atan/0 asinh/0 asin/0 acosh/0 acos/0 empty/0 not/0",
+    "path/1 last/1 range/2 halt_error/0 error/1 map/1 select/1 sort_by/1 group_by/1 unique_by/1 max_by/1 min_by/1",
+    "add/1 add/0 del/1 abs/0 map_values/1 recurse/1 recurse/2 recurse/0 to_entries/0 from_entries/0 with_entries/1",
+    "reverse/0 indices/1 index/1 rindex/1 paths/0 paths/1 isfinite/0 arrays/0 objects/0 iterables/0 booleans/0",
+    "numbers/0 normals/0 finites/0 strings/0 nulls/0 values/0 scalars/0 join/1 flatten/1 flatten/0 range/1",
+    "fromdateiso8601/0 todateiso8601/0 fromdate/0 todate/0 ltrimstr/1 rtrimstr/1 trimstr/1 match/2 match/1 test/2",
+    "test/1 capture/2 capture/1 scan/2 scan/1 splits/2 splits/1 split/2 sub/3 sub/2 gsub/3 gsub/2 while/2 until/2",
+    "limit/2 skip/2 range/3 first/1 isempty/1 all/2 any/2 all/1 any/1 all/0 any/0 nth/2 first/0 last/0 nth/1",
+    "combinations/0 combinations/1 transpose/0 in/1 inside/1 repeat/1 inputs/0 ascii_downcase/0 ascii_upcase/0",
+    "truncate_stream/1 fromstream/1 tostream/0 walk/1 pick/1 debug/1 INDEX/2 INDEX/1 JOIN/2 JOIN/3 JOIN/4 IN/1 IN/2",
+    "builtins/0",
+]

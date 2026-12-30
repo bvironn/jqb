@@ -1,0 +1,94 @@
+/// Behavior checked against jq 1.8.2. The differential runner covers far more cases.
+namespace jqb.filter
+
+/// Every output of `program` on `input` as compact JSON, then the error if one ended the run.
+priv fn eval(program: str, input: str) -> str needs { Crt, std.sys.Fs } {
+    let h = jqb.json.Heap.new()
+    let s = Source { name: "<top-level>", text: std.bytes.of_str(program), errors: [] }
+    let t = Tree.new()
+    let root = parse(mut s, mut t, mut h)
+    if s.errors.len() > 0 { return s.errors[0].clone() }
+    let empty = jqb.json.of_range(jqb.json.OBJECT, 0, 0)
+    let node = t.nodes[root.to_u64()]
+    let l = Linker.new(move s)
+    let c = Compiler.new(move t, move l.modules, empty, empty)
+    c.program(mut h, node.b, node.c)
+    if c.errors.len() > 0 { return c.errors[0].clone() }
+    let mode = InputMode { raw: false, slurp: false, stream: false, stream_errors: false, seq: false }
+    let m = Machine.new(move h, move c, [], mode, true, Paths { search: [], program: ".", binary: ".", home: .None })
+    let start = m.h.text.len()
+    m.h.text.push_str(input)
+    m.input = Input.piece(m.h, start, "in", mode, 0, 0)
+    let out = ""
+    if m.read() is .Value(v) {
+        m.start(v)
+        while m.next() is .Some(r) {
+            let text = m.h.dump(r)
+            out.push(std.text.from_utf8_lossy(text))
+            out.push(" ")
+        }
+        if m.error.kind() == jqb.json.INVALID {
+            let text = m.h.dump(m.h.cells[m.error.bits])
+            out.push("error ${std.text.from_utf8_lossy(text)}")
+        }
+    }
+    out
+}
+
+test "the identity program yields its input once" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval(".", "[1]") == "[1] "
+    }
+}
+
+test "generators run the last operand first" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval("[(1,2)+(10,20)]", "null") == "[11,12,21,22] "
+    }
+}
+
+test "reduce passes null on after an empty update" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval("reduce range(5) as $$x (0; empty)", "null") == "null "
+    }
+}
+
+test "an error after a try body is not caught by it" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval("try (1,2) catch 9 | if . == 2 then error(\"x\") else . end", "null") == "1 error \"x\""
+    }
+}
+
+test "break leaves only its own label" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval("[label $$a | (1, (label $$b | 2, break $$b, 3), 4, break $$a, 5)]", "null") == "[1,2,4] "
+    }
+}
+
+test "alternative patterns null the names their option lacks" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval(".[] as [$$a] ?// $$b | [$$a,$$b]", "[[1],2]") == "[1,null] [null,2] "
+    }
+}
+
+test "appending to a shared array does not change the original" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval("[1] as $$x | ($$x + [2]) as $$y | ($$x + [3]) | [., $$y, $$x]", "null") == "[[1,3],[1,2],[1]] "
+        assert eval("reduce range(6) as $$i ([]; . + [$$i]) | . as $$a | [$$a[0:3] + [9], $$a]", "null") == "[[0,1,2,9],[0,1,2,3,4,5]] "
+    }
+}
+
+test "paths, updates and deletions" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval("[path(..)]", "{\"a\":[1]}") == "[[],[\"a\"],[\"a\",0]] "
+        assert eval(".a[1] |= . + 1 | del(.b, .a[0])", "{\"a\":[1,2],\"b\":3}") == "{\"a\":[3]} "
+        assert eval("path(1)", "null") == "error \"Invalid path expression with result 1\""
+    }
+}
+
+test "syntax and binding errors quote the source" {
+    provide { Crt, std.sys.SystemFs } {
+        assert eval("1 +", "null") == "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 3:\n    1 +\n      ^"
+        assert eval("foo(1)", "null") == "jq: error: foo/1 is not defined at <top-level>, line 1, column 1:\n    foo(1)\n    ^^^"
+    }
+}

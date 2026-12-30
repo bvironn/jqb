@@ -1,0 +1,106 @@
+/// Generated JSON texts, valid and broken, run through both binaries with the identity filter.
+///
+/// Usage: `fuzz REFERENCE CANDIDATE WORK_DIR SEED COUNT`. The same seed gives the same texts.
+namespace jqb.differ
+
+priv const PIECES: Vec<str> = [
+    "null", "true", "false", "nul", "tru", "nan", "NaN", "-nan", "nan1", "Infinity", "-Infinity", "inf", "'a'",
+    "0", "-0", "1", "-1", "00", "007", "-01", "+5", ".5", "5.", "-.5", ".", "-", "1.000", "0.0", "0.00", "0.000000", "0.0000000",
+    "0.000001", "0.0000001", "0.00000123", "1e2", "1E+2", "1e-2", "12e-2", "1.5e3", "123e-10", "0e5", "0e-3", "0.0e2",
+    "1e1000", "-1e1000", "1e-1000", "1e999999999", "1e1000000000", "1e99999999999999", "1e", "1e+", "1.2.3", "1a", "0x10",
+    "100000000000000000000000001", "3.14159265358979323846264338327950288", "-9007199254740993",
+    "\"\"", "\"abc\"", "\"a b\"", "\"\\n\\t\\r\\b\\f\\/\\\\\\\"\"", "\"\\u00e9\"", "\"\\ud83d\\ude00\"", "\"\\ud800\"", "\"\\udc00\"",
+    "\"\\ud800x\"", "\"\\ud800\\u0041\"", "\"\\u12\"", "\"\\uzzzz\"", "\"\\x\"", "\"\\u0000\"", "\"\\u007f\"", "\"\x7f\"", "\"\t\"", "\"ñandú 日本 😀\"",
+    "\"a long string that is certainly wider than one vector\"", "\"a long string with an escape near its very end\\n\"", "\"abc", "\"abc\\",
+    "[", "]", "{", "}", ",", ":", " ", "\n", "\r\n", "\t", "\r",
+    "[]", "{}", "[1,2,3]", "[1 2]", "[1,]", "[,1]", "{\"a\":1}", "{\"a\":1,\"a\":2,\"b\":3}", "{\"a\"}", "{\"a\":}", "{a:1}", "{1:2}", "{\"a\":1,}",
+    "[[[[]]]]", "{\"a\":{\"b\":[{}]}}", "{\"b\":1,\"a\":2,\"A\":3,\"\":4}",
+]
+
+priv fn pick(mut r: std.rand.Rng, n: u64) -> u64 { r.below(n) }
+
+/// A valid value, nested at most `depth` levels.
+priv fn push_valid(mut out: str, mut r: std.rand.Rng, depth: u64) {
+    let kind = pick(mut r, if depth == 0 { 4 } else { 7 })
+    if kind < 2 {
+        let n = pick(mut r, 100000)
+        out.push(if pick(mut r, 2) == 0 { "$n" } else { "-$n.${pick(mut r, 1000)}" })
+    } else if kind == 2 {
+        out.push("\"key${pick(mut r, 30)}\"")
+    } else if kind == 3 {
+        out.push(["null", "true", "false", "\"x\\ny\"", "\"é\""][pick(mut r, 5)])
+    } else {
+        let object = kind == 6
+        let n = pick(mut r, 24)
+        out.push(if object { "{" } else { "[" })
+        for i in 0..n {
+            if i > 0 { out.push(if pick(mut r, 3) == 0 { " , " } else { "," }) }
+            if object { out.push("\"k${pick(mut r, 20)}\":") }
+            push_valid(mut out, mut r, depth - 1)
+        }
+        out.push(if object { "}" } else { "]" })
+    }
+}
+
+priv fn generate(mut r: std.rand.Rng) -> str {
+    let out = ""
+    if pick(mut r, 3) == 0 {
+        for _ in 0..1 + pick(mut r, 3) {
+            push_valid(mut out, mut r, 3)
+            out.push(["", " ", "\n", "\r\n"][pick(mut r, 4)])
+        }
+        return out
+    }
+    let open = pick(mut r, 3)
+    if open == 1 { out.push("[") }
+    if open == 2 { out.push("{\"k\":") }
+    for _ in 0..1 + pick(mut r, 6) {
+        out.push(PIECES[pick(mut r, PIECES.len())])
+        if pick(mut r, 3) == 0 { out.push(if open == 1 { "," } else { " " }) }
+    }
+    if open == 1 && pick(mut r, 4) != 0 { out.push("]") }
+    if open == 2 && pick(mut r, 4) != 0 { out.push("}") }
+    out
+}
+
+pub fn jqb.differ.json.main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 5 {
+        std.sys.Stdio.eprintln("usage: fuzz REFERENCE CANDIDATE WORK_DIR SEED COUNT")
+        return 2
+    }
+    std.sys.Fs.make_dir_all(args[2])?
+    let r = std.rand.seeded(std.num.parse_u64(args[3])?)
+    let count = std.num.parse_u64(args[4])?
+    let texts: Vec<str> = PIECES.clone()
+    for _ in 0..count { texts.push(generate(mut r)) }
+    let modes: Vec<Vec<str>> = [["-c"], [], ["-S"], ["-a", "-c"], ["-C"], ["-C", "-c"], ["--tab"]]
+    let commands: Vec<std.sys.Command> = []
+    for i in 0..texts.len() {
+        let path = std.path.join(args[2], "fuzz-$i.json")
+        std.sys.write_text(path, texts[i])?
+        for b in 0..2 {
+            let c = std.sys.command(args[b])
+            for m in modes[i % modes.len()] { c.args.push(m.clone()) }
+            c.args.push(".")
+            c.args.push(path.clone())
+            c.timeout_ns = 120_000_000_000
+            commands.push(c)
+        }
+    }
+    let results = std.sys.run_capture_batch(commands, WIDTH)?
+    let failed: u64 = 0
+    let accepted: u64 = 0
+    for i in 0..texts.len() {
+        if results[2 * i].status == .Code(0) { accepted += 1 }
+        if first_difference(results[2 * i], results[2 * i + 1]) is .Some(why) {
+            failed += 1
+            if failed <= SHOWN {
+                std.sys.Stdio.write_out("MISMATCH $i ${modes[i % modes.len()].len()}\n  text: ${texts[i]}\n  $why\n")?
+            }
+        }
+    }
+    let total = texts.len()
+    std.sys.Stdio.write_out("${total - failed} of $total texts match, $failed mismatch; the reference accepts $accepted\n")?
+    if failed == 0 { 0 } else { 1 }
+}

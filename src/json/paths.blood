@@ -1,0 +1,132 @@
+/// Reading, writing and deleting at paths, following jq's `jv_aux.c`.
+namespace jqb.json
+
+/// Checks that `path` is usable, or answers its error.
+priv fn Heap.path_error(mut h: Heap, path: Val) -> Option<Val> {
+    if path.kind() != ARRAY { return .Some(h.fail_with("Path must be specified as an array")) }
+    if path.size() > DEEP { return .Some(h.fail_with("Path too deep")) }
+    .None
+}
+
+pub fn Heap.get_path(mut h: Heap, root: Val, path: Val) -> Val {
+    if h.path_error(path) is .Some(e) { return e }
+    let v = root
+    for i in 0..path.size() {
+        v = h.get(v, h.cells[path.bits + i])
+        if v.kind() == INVALID { return v }
+    }
+    v
+}
+
+/// `root` with `item` at `path`. Changes containers in place where every handle on the way is owned.
+pub fn Heap.update_path(mut h: Heap, root: Val, path: Val, item: Val) -> Val {
+    if h.path_error(path) is .Some(e) { return e }
+    let held: Vec<Val> = []
+    let v = root
+    for i in 0..path.size() {
+        held.push(v)
+        let key = h.cells[path.bits + i]
+        let next = h.get(v, key)
+        if next.kind() == INVALID { return next }
+        if key.kind() != OBJECT {
+            let probe = h.probe_set(v, key)
+            if probe.kind() == INVALID { return probe }
+        }
+        v = if v.is_owned() && key.kind() != OBJECT { next } else { next.shared() }
+    }
+    let r = item
+    for k in 0..held.len() {
+        let i = held.len() - 1 - k
+        r = h.put(held[i], h.cells[path.bits + i], r)
+        if r.kind() == INVALID { return r }
+    }
+    r
+}
+
+/// The error [[Heap.set]] would give for `key`, found before anything deeper is evaluated.
+priv fn Heap.probe_set(mut h: Heap, v: Val, key: Val) -> Val {
+    let k = v.kind()
+    if key.kind() == STRING && (k == OBJECT || k == NULL) { return v }
+    if key.kind() == NUMBER && (k == ARRAY || k == NULL) {
+        let x = h.f64_of(key)
+        let i = clamp_i32(x)
+        if x == x && i <= 536870911 && (i >= 0 || (k == ARRAY && i + v.size().to_i64() >= 0)) { return v }
+    }
+    h.set(v, key, of_kind(NULL))
+}
+
+/// Deletes each key of `keys`, which is sorted, from `v`.
+priv fn Heap.delete_keys(mut h: Heap, v: Val, keys: Vec<Val>) -> Val {
+    if v.kind() == NULL || keys.is_empty() { return v }
+    if v.kind() == OBJECT {
+        let r = v
+        for key in keys {
+            if key.kind() != STRING { return h.fail_with("Cannot delete ${kind_name(key)} field of object") }
+            r = h.delete_key(r, key)
+        }
+        return r
+    }
+    if v.kind() != ARRAY { return h.fail_with("Cannot delete fields from ${kind_name(v)}") }
+    let n = v.size().to_i64()
+    let gone: Vec<bool> = Vec.filled<bool>(v.size(), false)
+    for key in keys {
+        if key.kind() == NUMBER {
+            let x = h.f64_of(key)
+            if x != x { continue }
+            let i = clamp_i32(x)
+            if x < 0.0 { i += n }
+            if i >= 0 && i < n { gone[i.to_u64()] = true }
+        } else if key.kind() == OBJECT {
+            match h.slice_range(v, key) {
+                .Ok(r) => { for i in r.0..r.1 { gone[i] = true } },
+                .Err(e) => { return e },
+            }
+        } else {
+            return h.fail_with("Cannot delete ${kind_name(key)} element of array")
+        }
+    }
+    let out: Vec<Val> = []
+    for i in 0..v.size() { if !gone[i] { out.push(h.cells[v.bits + i]) } }
+    h.array_of(out)
+}
+
+/// Deletes the sorted `paths` in `[from, to)`, which agree on their first `depth` keys.
+priv fn Heap.delete_sorted(mut h: Heap, v: Val, paths: Vec<Val>, from: u64, to: u64, depth: u64) -> Val {
+    let r = v
+    let keys: Vec<Val> = []
+    let i = from
+    while i < to {
+        let key = h.cells[paths[i].bits + depth]
+        let whole = paths[i].size() == depth + 1
+        let j = i + 1
+        while j < to && h.equal(key, h.cells[paths[j].bits + depth], 0) == 1 { j += 1 }
+        if whole {
+            keys.push(key)
+        } else {
+            let part = h.get(r, key)
+            if part.kind() == INVALID { return part }
+            if part.kind() != NULL {
+                part = h.delete_sorted(part, paths, i, j, depth + 1)
+                if part.kind() == INVALID { return part }
+                r = h.set(r, key, part)
+                if r.kind() == INVALID { return r }
+            }
+        }
+        i = j
+    }
+    h.delete_keys(r, keys)
+}
+
+pub fn Heap.delete_paths(mut h: Heap, v: Val, paths: Val) -> Val {
+    if paths.kind() != ARRAY { return h.fail_with("Paths must be specified as an array") }
+    let list: Vec<Val> = []
+    for i in 0..paths.size() { list.push(h.cells[paths.bits + i]) }
+    list.sort_by() { (a: Val, b: Val) -> Ordering => h.compare(a, b, 0).cmp(0) }
+    for p in list {
+        if p.kind() != ARRAY { return h.fail_with("Path must be specified as array, not ${kind_name(p)}") }
+        if p.size() > DEEP { return h.fail_with("Path too deep") }
+    }
+    if list.is_empty() { return v }
+    if list[0].size() == 0 { return of_kind(NULL) }
+    h.delete_sorted(v, list, 0, list.len(), 0)
+}

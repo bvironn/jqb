@@ -1,0 +1,874 @@
+/// Operations on arena values, with jq's results and error messages.
+///
+/// Values are immutable, except that an append may extend the last version of an array or object in
+/// place: older handles keep their own length, so they never see the new members.
+namespace jqb.json
+
+/// Not a JSON kind: an operation failed. With [[HAS_MESSAGE]], `bits` is the cell of its message.
+pub const INVALID: u64 = 0
+pub const HAS_MESSAGE: u64 = 8
+/// Set on an array or object with a header cell before its first member: the members in use and
+/// the capacity, both counted as cells.
+priv const GROWN: u64 = 8
+
+priv const DEEP: u64 = 10000
+/// The answer of [[Heap.compare]] when the values nest too deep.
+pub const TOO_DEEP: i64 = std.i64.MIN
+/// Objects above this many pairs are searched through a hash table.
+priv const LINEAR_LOOKUP: u64 = 8
+priv const TABLES: u64 = 64
+
+/// Maps keys to pair positions for the object starting at cell `at`. Appends to that object extend
+/// the table, and a shorter version of it ignores later pairs.
+pub struct Table {
+    pub at: u64,
+    pub count: u64,
+    pub slots: Vec<u32>,
+}
+
+@inline(always)
+pub fn of_bool(b: bool) -> Val { of_kind(if b { TRUE } else { FALSE }) }
+
+pub fn kind_name(v: Val) -> str {
+    let k = v.kind()
+    if k == NULL { "null" } else if k == NUMBER { "number" } else if k == STRING { "string" } else if k == ARRAY { "array" }
+    else if k == OBJECT { "object" } else if k == INVALID { "<invalid>" } else { "boolean" }
+}
+
+/// An error whose message is any value.
+pub fn Heap.raise(mut h: Heap, message: Val) -> Val {
+    let at = h.cells.len()
+    h.cells.push(message)
+    of_range(INVALID | HAS_MESSAGE, at, 0)
+}
+
+pub fn Heap.fail_with(mut h: Heap, message: str) -> Val {
+    let text = h.string(message)
+    h.raise(text)
+}
+
+pub fn compact_style() -> Style {
+    Style { pretty: false, indent: 0, tab: false, sorted: false, ascii: false, color: false, colors: [], newline: "\n" }
+}
+
+/// `v` as compact JSON.
+pub fn Heap.dump(mut h: Heap, v: Val) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, mut h, v, compact_style())
+    out
+}
+
+/// `v` as JSON cut to 29 bytes, as jq shows it in messages.
+pub fn Heap.brief(mut h: Heap, v: Val) -> str {
+    let shown = v
+    if v.kind() == STRING && v.size() > 30 { shown = h.slice_text(v, 0, 30) }
+    let text = h.dump(shown)
+    // jq reads the text as a C string.
+    let n = std.bytes.find_byte(text, 0, text.len(), 0)
+    if n > 29 {
+        let first = text.byte(0)
+        let close: str = if first == '"' { "\"" } else if first == '[' { "]" } else if first == '{' { "}" } else { "" }
+        let cut: u64 = if close.is_empty() { 26 } else { 25 }
+        while cut > 0 && text.byte(cut) & 0xc0 == 0x80 { cut -= 1 }
+        text.truncate(cut)
+        text.push_str("...")
+        text.push_str(close)
+    } else {
+        text.truncate(n)
+    }
+    text.into_str_lossy()
+}
+
+pub fn Heap.type_error(mut h: Heap, a: Val, why: str) -> Val {
+    let shown = h.brief(a)
+    h.fail_with("${kind_name(a)} ($shown) $why")
+}
+
+pub fn Heap.type_error2(mut h: Heap, a: Val, b: Val, why: str) -> Val {
+    let left = h.brief(a)
+    let right = h.brief(b)
+    h.fail_with("${kind_name(a)} ($left) and ${kind_name(b)} ($right) $why")
+}
+
+// Numbers
+
+priv const POWERS: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+/// A literal split into sign, significant digits and power of ten.
+priv struct Decimal {
+    priv negative: bool,
+    priv digits: Vec<u8>,
+    priv exponent: i64,
+}
+
+priv fn split_decimal(d: [u8]) -> Decimal {
+    let r = Decimal { negative: d[0] == '-', digits: [], exponent: 0 }
+    let i: u64 = if r.negative { 1 } else { 0 }
+    let point = false
+    while i < d.len() && d[i] != 'E' {
+        if d[i] == '.' {
+            point = true
+        } else {
+            if r.digits.len() > 0 || d[i] != '0' { r.digits.push(d[i]) }
+            if point { r.exponent -= 1 }
+        }
+        i += 1
+    }
+    if i < d.len() {
+        i += 1
+        let down = d[i] == '-'
+        if d[i] == '-' || d[i] == '+' { i += 1 }
+        let e: i64 = 0
+        while i < d.len() {
+            e = e * 10 + (d[i] - '0').to_i64()
+            i += 1
+        }
+        r.exponent += if down { -e } else { e }
+    }
+    while r.digits.len() > 0 && r.digits[r.digits.len() - 1] == '0' {
+        r.digits.truncate(r.digits.len() - 1)
+        r.exponent += 1
+    }
+    r
+}
+
+/// Converts a canonical literal. jq rounds to 17 digits, half to even, before it makes a double.
+priv fn literal_f64(d: [u8]) -> f64 {
+    let whole: u64 = 0
+    let scale: u64 = 0
+    let point = false
+    let i: u64 = if d[0] == '-' { 1 } else { 0 }
+    if d.len() <= 16 {
+        while i < d.len() {
+            let c = d[i]
+            if c == '.' { point = true }
+            else if c == 'E' { break }
+            else {
+                whole = whole * 10 + (c - '0').to_u64()
+                if point { scale += 1 }
+            }
+            i += 1
+        }
+        if i == d.len() {
+            let x = whole.to_f64() / POWERS[scale]
+            return if d[0] == '-' { -x } else { x }
+        }
+    }
+    let r = split_decimal(d)
+    if r.digits.is_empty() { return if r.negative { -0.0 } else { 0.0 } }
+    if r.digits.len() > 17 {
+        let last = r.digits[17]
+        let up = last > '5' || (last == '5' && (r.digits.len() > 18 || r.digits[16] & 1 == 1))
+        r.exponent += (r.digits.len() - 17).to_i64()
+        r.digits.truncate(17)
+        if up {
+            let k: u64 = 17
+            while k > 0 && r.digits[k - 1] == '9' {
+                r.digits[k - 1] = '0'
+                k -= 1
+            }
+            if k > 0 {
+                r.digits[k - 1] = r.digits[k - 1] + 1
+            } else {
+                r.digits = ['1']
+                r.exponent += 17
+            }
+        }
+    }
+    let text: Vec<u8> = []
+    if r.negative { text.push('-') }
+    text.push_bytes(r.digits)
+    text.push('e')
+    text.push_i64(std.num.clamp(r.exponent, -100000, 100000))
+    std.num.parse_f64_bytes(text) ?? 0.0
+}
+
+@inline
+pub fn Heap.f64_of(h: Heap, v: Val) -> f64 {
+    if v.is_literal() { literal_f64(h.bytes(v)) } else { std.f64.from_bits(v.bits) }
+}
+
+/// Truncates as C does after jq clamps an index to 32 bits.
+pub fn clamp_i32(x: f64) -> i64 {
+    if x != x { 0 } else { std.f64.clamp(x, -2147483648.0, 2147483647.0).to_i64() }
+}
+
+priv fn compare_literals(a: [u8], b: [u8]) -> i64 {
+    if a == b { return 0 }
+    let x = split_decimal(a)
+    let y = split_decimal(b)
+    let x_sign: i64 = if x.digits.is_empty() { 0 } else if x.negative { -1 } else { 1 }
+    let y_sign: i64 = if y.digits.is_empty() { 0 } else if y.negative { -1 } else { 1 }
+    if x_sign != y_sign { return if x_sign < y_sign { -1 } else { 1 } }
+    if x_sign == 0 { return 0 }
+    let x_top = x.exponent + x.digits.len().to_i64()
+    let y_top = y.exponent + y.digits.len().to_i64()
+    if x_top != y_top { return if x_top < y_top { -x_sign } else { x_sign } }
+    match std.bytes.cmp(x.digits, y.digits) { .Less => -x_sign, .Equal => 0, .Greater => x_sign }
+}
+
+/// jq's number order; NaN never equals anything.
+priv fn Heap.compare_numbers(h: Heap, a: Val, b: Val) -> i64 {
+    if a.is_literal() && b.is_literal() { return compare_literals(h.bytes(a), h.bytes(b)) }
+    let x = h.f64_of(a)
+    let y = h.f64_of(b)
+    if x < y { -1 } else if x == y { 0 } else { 1 }
+}
+
+// Order and equality
+
+priv fn order_i64(o: std.Ordering) -> i64 { match o { .Less => -1, .Equal => 0, .Greater => 1 } }
+
+/// Pair positions of `v` in key order.
+priv fn Heap.key_order(h: Heap, v: Val) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..v.size() { order.push(v.bits + 2 * i) }
+    order.sort_by() { (a: u64, b: u64) -> Ordering => std.bytes.cmp(h.bytes(h.cells[a]), h.bytes(h.cells[b])) }
+    order
+}
+
+/// Negative, zero or positive as `a` sorts before, with or after `b`, or [[TOO_DEEP]].
+pub fn Heap.compare(h: Heap, a: Val, b: Val, depth: u64) -> i64 {
+    if depth > DEEP { return TOO_DEEP }
+    let k = a.kind()
+    if k != b.kind() { return k.to_i64() - b.kind().to_i64() }
+    if k == NUMBER {
+        if !a.is_literal() && std.f64.is_nan(std.f64.from_bits(a.bits)) { return -1 }
+        if !b.is_literal() && std.f64.is_nan(std.f64.from_bits(b.bits)) { return 1 }
+        return h.compare_numbers(a, b)
+    }
+    if k == STRING { return order_i64(std.bytes.cmp(h.bytes(a), h.bytes(b))) }
+    if k == ARRAY {
+        let n = std.num.min(a.size(), b.size())
+        for i in 0..n {
+            let r = h.compare(h.cells[a.bits + i], h.cells[b.bits + i], depth + 1)
+            if r != 0 { return r }
+        }
+        return a.size().to_i64() - b.size().to_i64()
+    }
+    if k == OBJECT {
+        let x = h.key_order(a)
+        let y = h.key_order(b)
+        for i in 0..std.num.min(x.len(), y.len()) {
+            let r = order_i64(std.bytes.cmp(h.bytes(h.cells[x[i]]), h.bytes(h.cells[y[i]])))
+            if r != 0 { return r }
+        }
+        if x.len() != y.len() { return x.len().to_i64() - y.len().to_i64() }
+        for i in 0..x.len() {
+            let r = h.compare(h.cells[x[i] + 1], h.cells[y[i] + 1], depth + 1)
+            if r != 0 { return r }
+        }
+    }
+    0
+}
+
+/// 1 when equal, 0 when not, and -1 when the values nest too deep.
+pub fn Heap.equal(mut h: Heap, a: Val, b: Val, depth: u64) -> i64 {
+    if depth > DEEP { return -1 }
+    let k = a.kind()
+    if k != b.kind() { return 0 }
+    if k == NUMBER { return if h.compare_numbers(a, b) == 0 { 1 } else { 0 } }
+    if k == STRING { return if a.size() == b.size() && h.bytes(a) == h.bytes(b) { 1 } else { 0 } }
+    if k == ARRAY || k == OBJECT {
+        if a.size() != b.size() { return 0 }
+        if a.bits == b.bits { return 1 }
+        for i in 0..a.size() {
+            let r: i64 = 0
+            if k == ARRAY {
+                r = h.equal(h.cells[a.bits + i], h.cells[b.bits + i], depth + 1)
+            } else {
+                let at = h.find(b, h.cells[a.bits + 2 * i])
+                if at == b.size() { return 0 }
+                r = h.equal(h.cells[a.bits + 2 * i + 1], h.cells[b.bits + 2 * at + 1], depth + 1)
+            }
+            if r <= 0 { return r }
+        }
+    }
+    1
+}
+
+/// 1 when `a` contains `b`, 0 when not, and -1 when the values nest too deep.
+pub fn Heap.contains(mut h: Heap, a: Val, b: Val, depth: u64) -> i64 {
+    if depth > DEEP { return -1 }
+    let k = a.kind()
+    if k != b.kind() { return 0 }
+    if k == OBJECT {
+        for i in 0..b.size() {
+            let at = h.find(a, h.cells[b.bits + 2 * i])
+            if at == a.size() { return 0 }
+            let r = h.contains(h.cells[a.bits + 2 * at + 1], h.cells[b.bits + 2 * i + 1], depth + 1)
+            if r <= 0 { return r }
+        }
+        return 1
+    }
+    if k == ARRAY {
+        for i in 0..b.size() {
+            let r: i64 = 0
+            let j: u64 = 0
+            while j < a.size() && r == 0 {
+                r = h.contains(h.cells[a.bits + j], h.cells[b.bits + i], depth + 1)
+                j += 1
+            }
+            if r <= 0 { return r }
+        }
+        return 1
+    }
+    if k == STRING {
+        if b.size() == 0 { return 1 }
+        let d = h.bytes(a)
+        return if std.bytes.find(d, 0, d.len(), h.bytes(b)) < d.len() { 1 } else { 0 }
+    }
+    h.equal(a, b, 0)
+}
+
+// Strings
+
+/// Strings from this size on get spare room when they grow.
+priv const ROOMY: u64 = 256
+
+/// `a` followed by the bytes at `[from, from + n)`. Extends `a` in place when nothing follows it yet:
+/// it ends the buffer, or is the longest version of a growing string.
+priv fn Heap.join_text(mut h: Heap, a: Val, from: u64, n: u64) -> Val {
+    let size = a.size()
+    for i in 0..h.growing.len() {
+        let g = h.growing[i]
+        if g.at == a.bits && g.used == size && size + n <= g.room {
+            h.text.copy_within(a.bits + size, from, n)
+            h.growing[i].used = size + n
+            return of_range(STRING, a.bits, size + n)
+        }
+    }
+    if size >= ROOMY && a.bits + size != h.text.len() {
+        let at = h.text.len()
+        let room = 2 * (size + n)
+        h.text.resize(at + room, 0)
+        h.text.copy_within(at, a.bits, size)
+        h.text.copy_within(at + size, from, n)
+        h.growing[h.grown % h.growing.len()] = Growing { at, used: size + n, room }
+        h.grown += 1
+        return of_range(STRING, at, size + n)
+    }
+    let at = a.bits
+    if a.bits + a.size() != h.text.len() {
+        at = h.text.len()
+        h.text.resize(at + a.size(), 0)
+        h.text.copy_within(at, a.bits, a.size())
+    }
+    let end = h.text.len()
+    h.text.resize(end + n, 0)
+    h.text.copy_within(end, from, n)
+    of_range(STRING, at, a.size() + n)
+}
+
+pub fn Heap.concat_text(mut h: Heap, a: Val, b: Val) -> Val {
+    if a.size() == 0 { return b }
+    if b.size() == 0 { return a }
+    let r = h.join_text(a, b.bits, b.size())
+    r.meta = r.meta | (a.meta & b.meta & PLAIN)
+    r
+}
+
+pub fn Heap.codepoints(h: Heap, v: Val) -> u64 {
+    let n: u64 = 0
+    for c in h.bytes(v) { if c & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// Strings from this size on are worth a cursor.
+priv const LONG_TEXT: u64 = 128
+
+/// The characters of `v`, remembered for the next slice of it.
+priv fn Heap.count_text(mut h: Heap, v: Val) -> u64 {
+    if v.size() < LONG_TEXT { return h.codepoints(v) }
+    if h.cursor.at != v.bits || h.cursor.size != v.size() {
+        h.cursor = Cursor { at: v.bits, size: v.size(), total: h.codepoints(v), chars: 0, bytes: 0 }
+    }
+    h.cursor.total
+}
+
+/// The byte in `d` where character `to` starts, from character `chars` at `at`; or the end.
+priv fn walk_text(d: [u8], at: u64, chars: u64, to: u64) -> u64 {
+    let i = at
+    let n = chars
+    while i < d.len() && n < to {
+        i += 1
+        while i < d.len() && d[i] & 0xc0 == 0x80 { i += 1 }
+        n += 1
+    }
+    i
+}
+
+/// The part of a string between two codepoint positions, sharing its bytes.
+pub fn Heap.slice_text(mut h: Heap, v: Val, from: u64, to: u64) -> Val {
+    let known = h.cursor.at == v.bits && h.cursor.size == v.size() && h.cursor.chars <= from
+    let start = walk_text(h.bytes(v), if known { h.cursor.bytes } else { 0 }, if known { h.cursor.chars } else { 0 }, from)
+    let end = walk_text(h.bytes(v), start, from, to)
+    if h.cursor.at == v.bits && h.cursor.size == v.size() && to >= from {
+        h.cursor.chars = std.num.min(to, h.cursor.total)
+        h.cursor.bytes = end
+        if to > h.cursor.total { h.cursor.bytes = v.size() }
+    }
+    of_range(STRING | (v.meta & PLAIN), v.bits + start, end - start)
+}
+pub fn Heap.repeat_text(mut h: Heap, v: Val, times: f64) -> Val {
+    if times != times || times < 0.0 { return of_kind(NULL) }
+    let n = clamp_i32(times).to_u64()
+    let size = v.size() * n
+    if size >= 2147483647 - 8 { return h.fail_with("Repeat string result too long") }
+    let at = h.text.len()
+    h.text.reserve(size)
+    if size > 0 { for _ in 0..n {
+        let end = h.text.len()
+        h.text.resize(end + v.size(), 0)
+        h.text.copy_within(end, v.bits, v.size())
+    } }
+    of_range(STRING | (v.meta & PLAIN), at, size)
+}
+
+pub fn Heap.split_text(mut h: Heap, v: Val, by: Val) -> Val {
+    let tag = STRING | (v.meta & PLAIN)
+    let end = v.bits + v.size()
+    let parts: Vec<Val> = []
+    if by.size() == 0 {
+        let at = v.bits
+        while at < end {
+            let n: u64 = 1
+            while at + n < end && h.text.byte(at + n) & 0xc0 == 0x80 { n += 1 }
+            parts.push(of_range(tag, at, n))
+            at += n
+        }
+    } else {
+        let at = v.bits
+        while at < end {
+            let hit = std.bytes.find(h.text.view_of(), at, end, h.bytes(by))
+            parts.push(of_range(tag, at, hit - at))
+            if hit + by.size() == end { parts.push(of_range(tag, end, 0)) }
+            at = hit + by.size()
+        }
+    }
+    h.array_of(parts)
+}
+
+// Arrays
+
+pub fn Heap.array_of(mut h: Heap, items: Vec<Val>) -> Val {
+    let at = h.cells.len()
+    for x in items { h.cells.push(x) }
+    of_range(ARRAY, at, items.len())
+}
+
+/// Copies `used` cells to a block with room for `room` more, behind a header.
+priv fn Heap.regrow(mut h: Heap, from: u64, used: u64, room: u64) -> u64 {
+    let capacity = std.num.max(4, 2 * used + room)
+    h.cells.push(Val { meta: used, bits: capacity })
+    let at = h.cells.len()
+    h.cells.reserve(capacity)
+    for i in 0..used { h.cells.push(h.cells[from + i]) }
+    for _ in used..capacity { h.cells.push(of_kind(NULL)) }
+    at
+}
+
+/// Where `v`, holding `used` cells, can take `more`: its own place when nothing follows it yet.
+@inline
+priv fn Heap.place(mut h: Heap, v: Val, used: u64, more: u64) -> u64 {
+    if v.meta & GROWN != 0 && used > 0 {
+        let head = h.cells[v.bits - 1]
+        if head.meta == used && used + more <= head.bits {
+            h.cells[v.bits - 1] = Val { meta: used + more, bits: head.bits }
+            return v.bits
+        }
+    }
+    let at = h.regrow(v.bits, used, more)
+    h.cells[at - 1] = Val { meta: used + more, bits: h.cells[at - 1].bits }
+    at
+}
+
+pub fn Heap.append(mut h: Heap, v: Val, item: Val) -> Val {
+    let n = v.size()
+    let at = h.place(v, n, 1)
+    h.cells[at + n] = item
+    of_range(ARRAY | GROWN, at, n + 1)
+}
+
+pub fn Heap.concat_arrays(mut h: Heap, a: Val, b: Val) -> Val {
+    if b.size() == 0 { return a }
+    if a.size() == 0 { return b }
+    let n = a.size()
+    let at = h.place(a, n, b.size())
+    for i in 0..b.size() { h.cells[at + n + i] = h.cells[b.bits + i] }
+    of_range(ARRAY | GROWN, at, n + b.size())
+}
+
+/// Shares the cells of `v`. The result has no header, so appending to it copies.
+pub fn slice_array(v: Val, from: u64, to: u64) -> Val {
+    if from >= to { of_range(ARRAY, 0, 0) } else { of_range(ARRAY, v.bits + from, to - from) }
+}
+
+pub fn Heap.set_index(mut h: Heap, v: Val, index: i64, item: Val) -> Val {
+    let n = v.size()
+    let i = if index < 0 { index + n.to_i64() } else { index }
+    if i < 0 { return h.fail_with("Out of bounds negative array index") }
+    if i > 536870911 { return h.fail_with("Array index too large") }
+    let k = i.to_u64()
+    if k == n { return h.append(v, item) }
+    if k > n {
+        let at = h.place(v, n, k + 1 - n)
+        for j in n..k { h.cells[at + j] = of_kind(NULL) }
+        h.cells[at + k] = item
+        return of_range(ARRAY | GROWN, at, k + 1)
+    }
+    let at = h.cells.len()
+    for j in 0..n { h.cells.push(h.cells[v.bits + j]) }
+    h.cells[at + k] = item
+    of_range(ARRAY, at, n)
+}
+
+/// Every position where `b` occurs in `a`, with jq's treatment of matches past the end.
+priv fn Heap.positions(mut h: Heap, a: Val, b: Val) -> Val {
+    let found: Vec<Val> = []
+    for i in 0..a.size() {
+        let at: i64 = -1
+        for j in 0..b.size() {
+            // Past the end jq compares with an invalid value, which equals nothing.
+            let same: i64 = if i + j < a.size() { h.equal(h.cells[a.bits + i + j], h.cells[b.bits + j], 0) } else { 0 }
+            if same < 0 { return h.fail_with("Equality check too deep") }
+            if same == 0 { at = -1 } else if j == 0 && at == -1 { at = i.to_i64() }
+        }
+        if at > -1 { found.push(of_f64(at.to_f64())) }
+    }
+    h.array_of(found)
+}
+
+// Objects
+
+/// The position of `key` among the pairs of `v`, or `v.size()`.
+pub fn Heap.find(mut h: Heap, v: Val, key: Val) -> u64 {
+    let n = v.size()
+    if n <= LINEAR_LOOKUP {
+        for i in 0..n { if same_key(h, h.cells[v.bits + 2 * i], key) { return i } }
+        return n
+    }
+    if h.tables.is_empty() {
+        for _ in 0..TABLES { h.tables.push(Table { at: 0, count: 0, slots: [] }) }
+    }
+    let t = (v.bits ^ (v.bits >> 7)) % TABLES
+    if h.tables[t].at != v.bits {
+        h.tables[t] = Table { at: v.bits, count: 0, slots: [] }
+    }
+    if h.tables[t].count < n { h.index_pairs(t, v) }
+    let mask = h.tables[t].slots.len() - 1
+    let s = hash_bytes(h.bytes(key)) & mask
+    while h.tables[t].slots[s] != 0 {
+        let i = h.tables[t].slots[s].to_u64() - 1
+        // A position past the end belongs to a longer version, which cannot repeat an earlier key.
+        if same_key(h, h.cells[v.bits + 2 * i], key) { return std.num.min(i, n) }
+        s = (s + 1) & mask
+    }
+    n
+}
+
+priv fn Heap.index_pairs(mut h: Heap, t: u64, v: Val) {
+    let n = v.size()
+    if h.tables[t].slots.len() < 2 * n {
+        let size: u64 = 32
+        while size < 4 * n { size *= 2 }
+        h.tables[t].slots = Vec.filled<u32>(size, 0)
+        h.tables[t].count = 0
+    }
+    let mask = h.tables[t].slots.len() - 1
+    for i in h.tables[t].count..n {
+        let s = hash_bytes(h.bytes(h.cells[v.bits + 2 * i])) & mask
+        while h.tables[t].slots[s] != 0 { s = (s + 1) & mask }
+        h.tables[t].slots[s] = (i + 1).to_u32()
+    }
+    h.tables[t].count = n
+}
+
+/// The value at `key`, or an [[INVALID]] value without a message.
+@inline
+pub fn Heap.lookup(mut h: Heap, v: Val, key: Val) -> Val {
+    let at = h.find(v, key)
+    if at == v.size() { of_kind(INVALID) } else { h.cells[v.bits + 2 * at + 1] }
+}
+
+pub fn Heap.set_key(mut h: Heap, v: Val, key: Val, item: Val) -> Val {
+    let n = v.size()
+    let k = h.find(v, key)
+    if k == n {
+        let at = h.place(v, 2 * n, 2)
+        h.cells[at + 2 * n] = key
+        h.cells[at + 2 * n + 1] = item
+        return of_range(OBJECT | GROWN, at, n + 1)
+    }
+    let at = h.cells.len()
+    for i in 0..2 * n { h.cells.push(h.cells[v.bits + i]) }
+    h.cells[at + 2 * k + 1] = item
+    of_range(OBJECT, at, n)
+}
+
+pub fn Heap.delete_key(mut h: Heap, v: Val, key: Val) -> Val {
+    let n = v.size()
+    let k = h.find(v, key)
+    if k == n { return v }
+    let at = h.cells.len()
+    for i in 0..n {
+        if i != k {
+            h.cells.push(h.cells[v.bits + 2 * i])
+            h.cells.push(h.cells[v.bits + 2 * i + 1])
+        }
+    }
+    of_range(OBJECT, at, n - 1)
+}
+
+/// A copy of `count` cells of `v` with some spare room, which nothing else holds.
+priv fn Heap.own(mut h: Heap, v: Val, count: u64) -> Val {
+    let at = h.regrow(v.bits, count, 4)
+    for i in 0..count { h.cells[at + i] = h.cells[at + i].shared() }
+    Val { meta: (v.meta & ~255) | v.kind() | GROWN | OWNED, bits: at }
+}
+
+/// `v` with `item` at `key`. Changes `v` in place when it is owned; the result is owned too then,
+/// or when it had to be copied.
+pub fn Heap.put(mut h: Heap, v: Val, key: Val, item: Val) -> Val {
+    let k = v.kind()
+    if k == OBJECT && key.kind() == STRING {
+        let at = h.find(v, key)
+        if at == v.size() {
+            let r = h.set_key(v, key, item)
+            r.meta = r.meta | (v.meta & OWNED)
+            return r
+        }
+        let r = if v.is_owned() { v } else { h.own(v, 2 * v.size()) }
+        h.cells[r.bits + 2 * at + 1] = item
+        return r
+    }
+    if k == ARRAY && key.kind() == NUMBER {
+        let x = h.f64_of(key)
+        let i = clamp_i32(x)
+        if i < 0 { i += v.size().to_i64() }
+        if x == x && i >= 0 && i < v.size().to_i64() {
+            let r = if v.is_owned() { v } else { h.own(v, v.size()) }
+            h.cells[r.bits + i.to_u64()] = item
+            return r
+        }
+    }
+    let r = h.set(v, key, item)
+    if r.kind() == ARRAY && key.kind() == NUMBER { r.meta = r.meta | (v.meta & OWNED) }
+    r
+}
+
+/// `a` with the pairs of `b`, whose values win. `deep` merges objects found on both sides.
+pub fn Heap.merge(mut h: Heap, a: Val, b: Val, deep: bool, depth: u64) -> Val {
+    if depth > DEEP { return h.fail_with("Object merge too deep") }
+    if b.size() == 0 { return a }
+    if a.size() == 0 { return b }
+    let r = a
+    for i in 0..b.size() {
+        let key = h.cells[b.bits + 2 * i]
+        let item = h.cells[b.bits + 2 * i + 1].shared()
+        if deep && item.kind() == OBJECT {
+            let k = h.find(r, key)
+            if k < r.size() {
+                let old = h.cells[r.bits + 2 * k + 1]
+                if !r.is_owned() { old = old.shared() }
+                if old.kind() == OBJECT { item = h.merge(old, item, true, depth + 1) }
+                if item.kind() == INVALID { return item }
+            }
+        }
+        r = h.put(r, key, item)
+    }
+    r
+}
+
+/// The keys of an object, or the indices of an array.
+pub fn Heap.keys(mut h: Heap, v: Val, sorted: bool) -> Val {
+    let out: Vec<Val> = []
+    if v.kind() == ARRAY {
+        for i in 0..v.size() { out.push(of_f64(i.to_f64())) }
+    } else if sorted {
+        for at in h.key_order(v) { out.push(h.cells[at]) }
+    } else {
+        for i in 0..v.size() { out.push(h.cells[v.bits + 2 * i]) }
+    }
+    h.array_of(out)
+}
+
+// Indexing
+
+/// Start and end of a slice key over `v`, or the error in `.Err`.
+pub fn Heap.slice_range(mut h: Heap, v: Val, key: Val) -> Result<(u64, u64), Val> {
+    let start_key = h.string("start")
+    let end_key = h.string("end")
+    let from = h.lookup(key, start_key)
+    let to = h.lookup(key, end_key)
+    let n = (if v.kind() == ARRAY { v.size() } else { h.count_text(v) }).to_f64()
+    let from_ok = from.kind() == NULL || from.kind() == NUMBER
+    let to_ok = to.kind() == NULL || to.kind() == NUMBER
+    if !from_ok || !to_ok { return .Err(h.fail_with("Array/string slice indices must be integers")) }
+    let start: f64 = if from.kind() == NULL { 0.0 } else { h.f64_of(from) }
+    let end: f64 = if to.kind() == NULL { n } else { h.f64_of(to) }
+    if start != start { start = 0.0 }
+    if start < 0.0 { start += n }
+    start = std.f64.trunc(std.f64.clamp(start, 0.0, n))
+    if end != end { end = n }
+    if end < 0.0 { end += n }
+    if end < 0.0 { end = start }
+    let last = std.f64.trunc(std.f64.min(end, 2147483647.0))
+    if last > n { last = n }
+    if last < n && last < end { last += 1.0 }
+    if last < start { last = start }
+    .Ok((start.to_u64(), last.to_u64()))
+}
+
+pub fn Heap.get(mut h: Heap, v: Val, key: Val) -> Val {
+    let k = v.kind()
+    let kk = key.kind()
+    if k == OBJECT && kk == STRING {
+        let r = h.lookup(v, key)
+        return if r.kind() == INVALID { of_kind(NULL) } else { r }
+    }
+    if k == ARRAY && kk == NUMBER {
+        let x = h.f64_of(key)
+        if x != x { return of_kind(NULL) }
+        let i = clamp_i32(x)
+        if i < 0 { i += v.size().to_i64() }
+        return if i < 0 || i >= v.size().to_i64() { of_kind(NULL) } else { h.cells[v.bits + i.to_u64()] }
+    }
+    if (k == ARRAY || k == STRING) && kk == OBJECT {
+        return match h.slice_range(v, key) {
+            .Ok(r) => if k == ARRAY { slice_array(v, r.0, r.1) } else { h.slice_text(v, r.0, r.1) },
+            .Err(e) => e,
+        }
+    }
+    if k == ARRAY && kk == ARRAY { return h.positions(v, key) }
+    if k == NULL && (kk == STRING || kk == NUMBER || kk == OBJECT) { return of_kind(NULL) }
+    let shown = h.brief(key)
+    h.fail_with("Cannot index ${kind_name(v)} with ${kind_name(key)} ($shown)")
+}
+
+pub fn Heap.set(mut h: Heap, v: Val, key: Val, item: Val) -> Val {
+    let k = v.kind()
+    let kk = key.kind()
+    let missing = k == NULL
+    if kk == STRING && (k == OBJECT || missing) {
+        return h.set_key(if missing { of_range(OBJECT, 0, 0) } else { v }, key, item)
+    }
+    let array = if missing { of_range(ARRAY, 0, 0) } else { v }
+    if kk == NUMBER && (k == ARRAY || missing) {
+        let x = h.f64_of(key)
+        if x != x { return h.fail_with("Cannot set array element at NaN index") }
+        return h.set_index(array, clamp_i32(x), item)
+    }
+    if kk == OBJECT && (k == ARRAY || missing) {
+        let (from, to) = match h.slice_range(array, key) { .Ok(r) => r, .Err(e) => { return e } }
+        if item.kind() != ARRAY { return h.fail_with("A slice of an array can only be assigned another array") }
+        let out: Vec<Val> = []
+        for i in 0..from { out.push(h.cells[array.bits + i]) }
+        for i in 0..item.size() { out.push(h.cells[item.bits + i]) }
+        for i in to..array.size() { out.push(h.cells[array.bits + i]) }
+        return h.array_of(out)
+    }
+    if kk == OBJECT && k == STRING { return h.fail_with("Cannot update string slices") }
+    h.fail_with("Cannot update field at ${kind_name(key)} index of ${kind_name(v)}")
+}
+
+// Arithmetic
+
+@derive(Copy, Eq)
+pub enum Op { Add, Subtract, Multiply, Divide, Modulo, Equal, NotEqual, Less, Greater, LessEqual, GreaterEqual }
+
+/// C's saturating conversion to a 64-bit integer.
+priv fn saturate(x: f64) -> i64 {
+    if x >= 9223372036854775807.0 { std.i64.MAX } else if x <= -9223372036854775808.0 { std.i64.MIN } else { x.to_i64() }
+}
+
+@inline
+pub fn Heap.binary(mut h: Heap, op: Op, a: Val, b: Val) -> Val {
+    if a.kind() == NUMBER && b.kind() == NUMBER && op != .Modulo && !(a.is_literal() && b.is_literal()) {
+        let x = h.f64_of(a)
+        let y = h.f64_of(b)
+        if op == .Add { return of_f64(x + y) }
+        if op == .Subtract { return of_f64(x - y) }
+        if op == .Multiply { return of_f64(x * y) }
+        if op == .Divide && y != 0.0 { return of_f64(x / y) }
+        if x == x && y == y {
+            if op == .Less { return of_bool(x < y) }
+            if op == .Greater { return of_bool(x > y) }
+            if op == .LessEqual { return of_bool(x <= y) }
+            if op == .GreaterEqual { return of_bool(x >= y) }
+            if op == .Equal { return of_bool(x == y) }
+        }
+    }
+    h.binary_general(op, a, b)
+}
+
+priv fn Heap.binary_general(mut h: Heap, op: Op, a: Val, b: Val) -> Val {
+    let k = a.kind()
+    let kk = b.kind()
+    let numbers = k == NUMBER && kk == NUMBER
+    match op {
+        .Add => {
+            if k == NULL { return b }
+            if kk == NULL { return a }
+            if numbers { return of_f64(h.f64_of(a) + h.f64_of(b)) }
+            if k == STRING && kk == STRING { return h.concat_text(a, b) }
+            if k == ARRAY && kk == ARRAY { return h.concat_arrays(a, b) }
+            if k == OBJECT && kk == OBJECT { return h.merge(a, b, false, 0) }
+            h.type_error2(a, b, "cannot be added")
+        },
+        .Subtract => {
+            if numbers { return of_f64(h.f64_of(a) - h.f64_of(b)) }
+            if k != ARRAY || kk != ARRAY { return h.type_error2(a, b, "cannot be subtracted") }
+            let out: Vec<Val> = []
+            for i in 0..a.size() {
+                let x = h.cells[a.bits + i]
+                let found: i64 = 0
+                let j: u64 = 0
+                while j < b.size() && found == 0 {
+                    found = h.equal(x, h.cells[b.bits + j], 0)
+                    j += 1
+                }
+                if found < 0 { return h.fail_with("Equality check too deep") }
+                if found == 0 { out.push(x) }
+            }
+            h.array_of(out)
+        },
+        .Multiply => {
+            if numbers { return of_f64(h.f64_of(a) * h.f64_of(b)) }
+            if k == STRING && kk == NUMBER { return h.repeat_text(a, h.f64_of(b)) }
+            if k == NUMBER && kk == STRING { return h.repeat_text(b, h.f64_of(a)) }
+            if k == OBJECT && kk == OBJECT { return h.merge(a, b, true, 0) }
+            h.type_error2(a, b, "cannot be multiplied")
+        },
+        .Divide => {
+            if numbers {
+                let y = h.f64_of(b)
+                if y == 0.0 { return h.type_error2(a, b, "cannot be divided because the divisor is zero") }
+                return of_f64(h.f64_of(a) / y)
+            }
+            if k == STRING && kk == STRING { return h.split_text(a, b) }
+            h.type_error2(a, b, "cannot be divided")
+        },
+        .Modulo => {
+            if !numbers { return h.type_error2(a, b, "cannot be divided (remainder)") }
+            let x = h.f64_of(a)
+            let y = h.f64_of(b)
+            if x != x || y != y { return of_f64(std.f64.NAN) }
+            let d = saturate(y)
+            if d == 0 { return h.type_error2(a, b, "cannot be divided (remainder) because the divisor is zero") }
+            of_f64(if d == -1 { 0.0 } else { (saturate(x) % d).to_f64() })
+        },
+        .Equal | .NotEqual => {
+            let r = h.equal(a, b, 0)
+            if r < 0 { return h.fail_with("Equality check too deep") }
+            of_bool((r == 1) == (op == .Equal))
+        },
+        _ => {
+            let r = h.compare(a, b, 0)
+            if r == TOO_DEEP { return h.fail_with("Comparison too deep") }
+            of_bool(match op { .Less => r < 0, .Greater => r > 0, .LessEqual => r <= 0, _ => r >= 0 })
+        },
+    }
+}

@@ -1,0 +1,41 @@
+/// The machine's view of its inputs, for the main loop and the `input*` builtins.
+namespace jqb.filter
+
+/// Reads the next input value for the main loop, first dropping all that the last run made.
+pub fn Machine.read(mut m: Machine) -> jqb.json.Step needs { Crt, std.sys.Fs } {
+    let idle = m.input.resettable()
+    m.h.text_base = m.sealed_text
+    m.h.cells_base = m.sealed_cells
+    if idle { m.h.reset(m.input.window_end()) } else if m.h.size() > m.collect_at {
+        // What the last run left on the stacks is over.
+        m.start(jqb.json.of_kind(jqb.json.NULL))
+        m.collect()
+    }
+    m.input.read(mut m.h, idle)
+}
+
+pub fn Machine.next_input(mut m: Machine) -> jqb.json.Val needs { Crt, std.sys.Fs } {
+    match m.input.read(mut m.h, false) {
+        .Value { value } => value,
+        .End => m.h.fail_with("break"),
+        .Bad => m.h.fail_with(m.input.error),
+    }
+}
+
+/// The input file and line, as jq shows them in errors.
+pub fn Machine.position(mut m: Machine) -> str needs { Crt, std.sys.Fs } {
+    m.input.settle(mut m.h)
+    let file = m.input.file()
+    if file.is_empty() { "<unknown>" } else { "$file:${m.input.line()}" }
+}
+
+pub fn Machine.input_line(mut m: Machine) -> u64 needs { Crt, std.sys.Fs } {
+    m.input.settle(mut m.h)
+    m.input.line()
+}
+
+pub fn Machine.input_name(mut m: Machine) -> jqb.json.Val needs { Crt, std.sys.Fs } {
+    m.input.settle(mut m.h)
+    let file = m.input.file()
+    if file.is_empty() { jqb.json.of_kind(jqb.json.NULL) } else { m.h.string(std.bytes.of_str(file)) }
+}

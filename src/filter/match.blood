@@ -1,0 +1,171 @@
+/// `_match_impl`, the function under every regex builtin, after `f_match` in jq's `builtin.c`.
+namespace jqb.filter
+
+/// A compiled expression kept for the next call with the same pattern and flags.
+pub struct Compiled {
+    pub pattern: Vec<u8>,
+    pub options: jqb.regex.Options,
+    pub regex: jqb.regex.Regex,
+    pub matcher: jqb.regex.Matcher,
+}
+
+priv const KEPT: u64 = 32
+
+/// How far a text has been counted: `n` characters start before byte `at`.
+@derive(Copy)
+priv struct Counted {
+    priv at: u64,
+    priv n: u64,
+}
+
+/// Counts on to `to` as jq does: by the size each first byte announces.
+priv fn count_to(d: [u8], from: Counted, to: u64) -> Counted {
+    let c = if from.at <= to { from } else { Counted { at: 0, n: 0 } }
+    while c.at < to {
+        let b = d[c.at]
+        c.at += if b < 0x80 { 1 } else if b & 0xe0 == 0xc0 { 2 } else if b & 0xf0 == 0xe0 { 3 } else { 4 }
+        c.n += 1
+    }
+    c
+}
+/// Finds or compiles a pattern; `.Err` holds the message of an invalid one.
+priv fn Machine.compiled(mut m: Machine, pattern: jqb.json.Val, options: jqb.regex.Options) -> Result<u64, str> {
+    let text = m.h.bytes(pattern)
+    for i in 0..m.regexes.len() {
+        if m.regexes[i].options == options && m.regexes[i].pattern.view_of() == text { return .Ok(i) }
+    }
+    let regex: Result<jqb.regex.Regex, str> = try { Result.Ok(jqb.regex.compile(text, options)?) } catch { jqb.regex.Error { message } => Result.Err(message) }
+    match move regex {
+        .Err(why) => .Err(why),
+        .Ok(r) => {
+            let kept = Compiled { pattern: m.h.bytes(pattern).to_vec(), options, matcher: jqb.regex.Matcher.new(r), regex: r }
+            if m.regexes.len() == KEPT { m.regexes.clear() }
+            m.regexes.push(kept)
+            .Ok(m.regexes.len() - 1)
+        },
+    }
+}
+
+pub fn Machine.match_regex(mut m: Machine, v: jqb.json.Val, pattern: jqb.json.Val, flags: jqb.json.Val, only_test: bool) -> jqb.json.Val {
+    if v.kind() != jqb.json.STRING { return m.h.type_error(v, "cannot be matched, as it is not a string") }
+    if pattern.kind() != jqb.json.STRING { return m.h.type_error(pattern, "is not a string") }
+    let options = jqb.regex.Options {}
+    let global = false
+    if flags.kind() == jqb.json.STRING {
+        for c in m.h.bytes(flags) {
+            match c {
+                'g' => { global = true },
+                'i' => { options.ignore_case = true },
+                'x' => { options.extended = true },
+                'm' => { options.dot_all = true },
+                's' => { options.single_line = true },
+                'p' => {
+                    options.dot_all = true
+                    options.single_line = true
+                },
+                'l' => { options.longest = true },
+                'n' => { options.not_empty = true },
+                _ => {
+                    let shown = std.text.from_utf8_lossy(m.h.bytes(flags))
+                    return m.h.fail_with("$shown is not a valid modifier string")
+                },
+            }
+        }
+    } else if flags.kind() != jqb.json.NULL {
+        return m.h.type_error(flags, "is not a string")
+    }
+    let which = match m.compiled(pattern, options) { .Ok(i) => i, .Err(why) => { return m.h.fail_with("Regex failure: $why") } }
+    // Taken out while it runs, because building results changes the machine.
+    let kept = m.regexes.remove(which) catch { std.NotFound { .. } => { return m.h.fail_with("Regex failure: abort") } }
+    let r = m.collect_matches(mut kept, v, global, only_test)
+    m.regexes.push(kept)
+    r
+}
+
+priv fn Machine.collect_matches(mut m: Machine, mut c: Compiled, v: jqb.json.Val, global: bool, only_test: bool) -> jqb.json.Val {
+    let out: Vec<jqb.json.Val> = []
+    let from: u64 = 0
+    let counted = Counted { at: 0, n: 0 }
+    loop {
+        let found = c.regex.search(mut c.matcher, m.h.bytes(v), from)
+        if !found {
+            if c.matcher.gave_up { return m.h.fail_with("Regex failure: retry-limit-in-match over") }
+            break
+        }
+        if only_test { return jqb.json.of_bool(true) }
+        let start = c.matcher.slots[0]
+        let end = c.matcher.slots[1]
+        // Later matches count on from here, or a long text would be counted once for each.
+        counted = count_to(m.h.bytes(v), counted, start)
+        out.push(m.match_object(c, v, start, end, counted))
+        // jq steps one byte past an empty match, even inside a character.
+        from = if start == end { end + 1 } else { end }
+        if !global || from > v.size() { break }
+    }
+    if only_test { jqb.json.of_bool(false) } else { m.h.array_of(out) }
+}
+
+/// Offset and length of `[start, end)` in characters. A start inside a character is never met,
+/// so jq then counts from the beginning of the text.
+priv fn Machine.span(m: Machine, v: jqb.json.Val, start: u64, end: u64, near: Counted) -> (f64, f64) {
+    let d = m.h.bytes(v)
+    let first = count_to(d, near, start)
+    if start == end { return (first.n.to_f64(), 0.0) }
+    let all = count_to(d, first, end)
+    if d[start] & 0xc0 == 0x80 { (0.0, all.n.to_f64()) } else { (first.n.to_f64(), (all.n - first.n).to_f64()) }
+}
+
+priv fn Machine.piece(m: Machine, v: jqb.json.Val, start: u64, end: u64) -> jqb.json.Val {
+    let _ = m
+    jqb.json.of_range(jqb.json.STRING | (v.meta & jqb.json.PLAIN), v.bits + start, end - start)
+}
+
+priv fn Machine.key(mut m: Machine, slot: u64) -> jqb.json.Val { m.names[slot] }
+
+priv fn Machine.match_object(mut m: Machine, c: Compiled, v: jqb.json.Val, start: u64, end: u64, near: Counted) -> jqb.json.Val {
+    let captures: Vec<jqb.json.Val> = []
+    let groups = c.regex.names.len()
+    let nothing = jqb.json.of_kind(jqb.json.NULL)
+    for g in 1..groups {
+        let name = nothing
+        if !c.regex.names[g].is_empty() {
+            let text = c.regex.names[g].clone()
+            name = m.h.string(std.bytes.of_str(text))
+        }
+        let span = c.matcher.group(g)
+        let offset: f64 = -1.0
+        let size: f64 = 0.0
+        let text = nothing
+        if span is .Some(s) {
+            // Inside an empty match jq reports every group at the match itself.
+            let (x, y) = if start == end { m.span(v, start, start, near) } else { m.span(v, s.0, s.1, near) }
+            offset = x
+            size = y
+            text = if start == end { m.piece(v, start, start) } else { m.piece(v, s.0, s.1) }
+        }
+        // Empty captures list their text before their length.
+        let empty = size == 0.0
+        let at = m.h.cells.len()
+        m.h.cells.push(m.key(0))
+        m.h.cells.push(number(offset))
+        m.h.cells.push(m.key(if empty { 2 } else { 1 }))
+        m.h.cells.push(if empty { text } else { number(size) })
+        m.h.cells.push(m.key(if empty { 1 } else { 2 }))
+        m.h.cells.push(if empty { number(size) } else { text })
+        m.h.cells.push(m.key(3))
+        m.h.cells.push(name)
+        captures.push(jqb.json.of_range(jqb.json.OBJECT, at, 4))
+    }
+    let list = m.h.array_of(captures)
+    let (offset, size) = m.span(v, start, end, near)
+    let at = m.h.cells.len()
+    m.h.cells.push(m.key(0))
+    m.h.cells.push(number(offset))
+    m.h.cells.push(m.key(1))
+    m.h.cells.push(number(size))
+    m.h.cells.push(m.key(2))
+    m.h.cells.push(m.piece(v, start, end))
+    m.h.cells.push(m.key(4))
+    m.h.cells.push(list)
+    jqb.json.of_range(jqb.json.OBJECT, at, 4)
+}

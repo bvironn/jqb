@@ -1,0 +1,45 @@
+namespace jqb.regex
+
+priv fn found(pattern: str, text: str, options: Options) -> str {
+    let r = try { compile(std.bytes.of_str(pattern), options)? } catch { Error { message } => { return message } }
+    let m = Matcher.new(r)
+    if !r.search(mut m, std.bytes.of_str(text), 0) { return "none" }
+    let out = ""
+    for g in 0..r.names.len() {
+        match m.group(g) {
+            .Some(s) => { out.push("[${s.0},${s.1}]") },
+            .None => { out.push("[]") },
+        }
+    }
+    out
+}
+
+test "alternatives and captures follow backtracking order" {
+    assert found("(a|ab)(c|bcd)(d*)", "abcd", Options {}) == "[0,4][0,1][1,4][4,4]"
+    assert found("(a*)+", "aaa", Options {}) == "[0,3][3,3]"
+    assert found("(foo)|(bar)", "bar", Options {}) == "[0,3][][0,3]"
+}
+
+test "a group that opens again forgets its last end for its own references" {
+    assert found("(a|b|(?(1)x)){2,}", "ab", Options {}) == "[0,2][2,2]"
+}
+
+test "small bodies are repeated in place, so an empty turn does not end the loop" {
+    assert found("(?i:^|x){2,}a", "xa", Options {}) == "[0,2]"
+}
+
+test "look-behind accepts what Oniguruma can size after trimming" {
+    assert found("(?<=a*?b)c", "abc", Options {}) == "[2,3]"
+    assert found("(?<=a+b)c", "abc", Options {}) == "invalid pattern in look-behind"
+    assert found("(?<=a|bc)c", "abc", Options {}) == "invalid pattern in look-behind"
+}
+
+test "folding spans neighboring characters" {
+    assert found("SS", "ß", Options { ignore_case: true }) == "[0,2]"
+}
+
+test "messages" {
+    assert found("(", "", Options {}) == "end pattern with unmatched parenthesis"
+    assert found("a**", "aa", Options {}) == "[0,2]"
+    assert found("*", "", Options {}) == "target of repeat operator is not specified"
+}

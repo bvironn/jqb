@@ -1,0 +1,306 @@
+/// The command line, following `main.c` of jq 1.8.2 option by option.
+namespace jqb
+
+priv const VERSION: str = "1.8.2"
+/// What the reference reports for its own build, which programs can read as `$JQ_BUILD_CONFIGURATION`.
+priv const BUILD: str = "--disable-docs --with-oniguruma=builtin --disable-shared --enable-static --enable-all-static 'CFLAGS=-O2 -pthread -fstack-protector-all -Wl,--stack,8388608' LDFLAGS=-s"
+
+priv const USAGE: str = r##"jq - commandline JSON processor [version 1.8.2]
+
+Usage:	jq [options] <jq filter> [file...]
+	jq [options] --args <jq filter> [strings...]
+	jq [options] --jsonargs <jq filter> [JSON_TEXTS...]
+
+jq is a tool for processing JSON inputs, applying the given filter to
+its JSON text inputs and producing the filter's results as JSON on
+standard output.
+
+The simplest filter is ., which copies jq's input to its output
+unmodified except for formatting. For more advanced filters see
+the jq(1) manpage ("man jq") and/or https://jqlang.org/.
+
+Example:
+
+	$ echo '{"foo": 0}' | jq .
+	{
+	  "foo": 0
+	}
+
+"##
+
+priv const OPTIONS_HELP: str = r##"Command options:
+  -n, --null-input          use `null` as the single input value;
+  -R, --raw-input           read each line as string instead of JSON;
+  -s, --slurp               read all inputs into an array and use it as
+                            the single input value;
+  -c, --compact-output      compact instead of pretty-printed output;
+  -r, --raw-output          output strings without escapes and quotes;
+      --raw-output0         implies -r and output NUL after each output;
+  -j, --join-output         implies -r and output without newline after
+                            each output;
+  -a, --ascii-output        output strings by only ASCII characters
+                            using escape sequences;
+  -S, --sort-keys           sort keys of each object on output;
+  -C, --color-output        colorize JSON output;
+  -M, --monochrome-output   disable colored output;
+      --tab                 use tabs for indentation;
+      --indent n            use n spaces for indentation (max 7 spaces);
+      --unbuffered          flush output stream after each output;
+      --stream              parse the input value in streaming fashion;
+      --stream-errors       implies --stream and report parse error as
+                            an array;
+      --seq                 parse input/output as application/json-seq;
+  -f, --from-file           load the filter from a file;
+  -L, --library-path dir    search modules from the directory;
+      --arg name value      set $name to the string value;
+      --argjson name value  set $name to the JSON value;
+      --slurpfile name file set $name to an array of JSON values read
+                            from the file;
+      --rawfile name file   set $name to string contents of file;
+      --args                consume remaining arguments as positional
+                            string values;
+      --jsonargs            consume remaining arguments as positional
+                            JSON values;
+  -e, --exit-status         set exit status code based on the output;
+  -b, --binary              open input/output streams in binary mode;
+  -V, --version             show the version;
+  --build-configuration     show jq's build configuration;
+  -h, --help                show the help;
+  --                        terminates argument processing;
+
+Named arguments are also available as $ARGS.named[], while
+positional arguments are available as $ARGS.positional[].
+"##
+
+pub struct Cli {
+    priv program: Option<str>,
+    priv files: Vec<str>,
+    priv positional: json.Val,
+    priv named: json.Val,
+    priv libraries: Vec<str>,
+    priv mode: filter.InputMode,
+    priv style: json.Style,
+    priv null_input: bool,
+    priv raw: bool,
+    priv raw0: bool,
+    priv newline: bool,
+    priv unbuffered: bool,
+    priv from_file: bool,
+    priv exit_status: bool,
+    priv binary: bool,
+    priv color: bool,
+    priv plain: bool,
+    priv listing: bool,
+}
+
+/// How reading the command line ended before running: text for a stream, and the exit status.
+pub struct Stop {
+    priv out: str,
+    priv err: str,
+    priv status: u8,
+}
+
+priv fn refuse(message: str) -> Stop {
+    Stop {
+        out: "",
+        err: "$message\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs at https://jqlang.org\n",
+        status: 2,
+    }
+}
+
+priv fn short_usage() -> Stop {
+    Stop { out: "", err: "${USAGE}For listing the command options, use jq --help.\n", status: 2 }
+}
+
+priv fn name_value(mut h: json.Heap, text: str) -> json.Val { h.string(std.bytes.of_str(text)) }
+
+priv fn parse_argument(mut h: json.Heap, text: str) -> json.Val {
+    let at = h.text.len()
+    h.text.push_str(text)
+    h.parse_text(at, h.text.len())
+}
+
+/// `strtol` over a whole argument, limited to the indents jq accepts.
+priv fn indent_of(text: str) -> Option<i64> {
+    let n = std.num.parse_i64(if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }) ?? 99
+    if n < -1 || n > 7 { .None } else { .Some(n) }
+}
+
+/// Reads the arguments into `c`, or answers why jq would stop right away.
+pub fn Cli.parse(mut c: Cli, mut h: json.Heap, args: Vec<str>) -> Option<Stop> needs { std.sys.Fs } {
+    let strings = false
+    let values = false
+    let done = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let letter: u8 = if a.len() > 1 { a.byte(1) } else { 0 }
+        let option = a.starts_with("-") && (letter == '-' || (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z'))
+        if done || !option {
+            if c.program.is_none() {
+                c.program = .Some(a)
+            } else if strings {
+                c.positional = h.append(c.positional, name_value(mut h, a))
+            } else if values {
+                let v = parse_argument(mut h, a)
+                if v.kind() == json.INVALID { return .Some(refuse("jq: invalid JSON text passed to --jsonargs")) }
+                c.positional = h.append(c.positional, v)
+            } else {
+                c.files.push(a)
+            }
+            i += 1
+            continue
+        }
+        if a == "--" {
+            done = true
+            i += 1
+            continue
+        }
+        // One long option, or each letter of a group.
+        let long = a.starts_with("--")
+        let names: Vec<str> = []
+        if long { names.push(a[2..a.len()].clone()) } else { for ch in a[1..a.len()].chars() { names.push(std.text.from_utf8_lossy(encode(ch))) } }
+        let k: u64 = 0
+        while k < names.len() {
+            let name: str = if long { names[k].clone() } else { long_name(names[k]) }
+            k += 1
+            if name == "slurp" { c.mode.slurp = true }
+            else if name == "raw-output" { c.raw = true }
+            else if name == "raw-output0" {
+                c.raw = true
+                c.raw0 = true
+                c.newline = false
+            }
+            else if name == "join-output" {
+                c.raw = true
+                c.newline = false
+            }
+            else if name == "compact-output" {
+                c.style.pretty = false
+                c.style.tab = false
+            }
+            else if name == "color-output" { c.color = true }
+            else if name == "monochrome-output" { c.plain = true }
+            else if name == "ascii-output" { c.style.ascii = true }
+            else if name == "unbuffered" { c.unbuffered = true }
+            else if name == "sort-keys" { c.style.sorted = true }
+            else if name == "raw-input" { c.mode.raw = true }
+            else if name == "null-input" { c.null_input = true }
+            else if name == "from-file" { c.from_file = true }
+            else if name == "binary" { c.binary = true }
+            else if name == "tab" {
+                c.style.pretty = true
+                c.style.tab = true
+            }
+            else if name == "seq" { c.mode.seq = true }
+            else if name == "stream" { c.mode.stream = true }
+            else if name == "stream-errors" {
+                c.mode.stream = true
+                c.mode.stream_errors = true
+            }
+            else if name == "exit-status" { c.exit_status = true }
+            else if name == "debug-dump-disasm" { c.listing = true }
+            else if name == "args" {
+                strings = true
+                values = false
+            }
+            else if name == "jsonargs" {
+                strings = false
+                values = true
+            }
+            else if name == "library-path" {
+                if !long && k < names.len() {
+                    let rest = ""
+                    while k < names.len() {
+                        rest.push(names[k])
+                        k += 1
+                    }
+                    c.libraries.push(rest)
+                } else if i + 1 >= args.len() {
+                    return .Some(refuse("-L takes a parameter: (e.g. -L /search/path or -L/search/path)"))
+                } else {
+                    i += 1
+                    c.libraries.push(args[i].clone())
+                }
+            }
+            else if name == "indent" {
+                if i + 1 >= args.len() { return .Some(refuse("jq: --indent takes one parameter")) }
+                let .Some(n) = indent_of(args[i + 1]) else { return .Some(refuse("jq: --indent takes a number between -1 and 7")) }
+                c.style.pretty = true
+                c.style.tab = n < 0
+                c.style.indent = std.num.max(n, 0).to_u64()
+                i += 1
+            }
+            else if name == "arg" || name == "argjson" || name == "rawfile" || name == "slurpfile" {
+                if i + 2 >= args.len() {
+                    let example: str = if name == "arg" { "value" } else if name == "argjson" { "text" } else { "filename" }
+                    return .Some(refuse("jq: --$name takes two parameters (e.g. --$name varname $example)"))
+                }
+                let key = name_value(mut h, args[i + 1])
+                if h.find(c.named, key) == c.named.size() {
+                    let v = json.of_kind(json.NULL)
+                    if name == "arg" {
+                        v = name_value(mut h, args[i + 2])
+                    } else if name == "argjson" {
+                        v = parse_argument(mut h, args[i + 2])
+                        if v.kind() == json.INVALID { return .Some(refuse("jq: invalid JSON text passed to --argjson")) }
+                    } else {
+                        match filter.load_value(mut h, args[i + 2], name == "rawfile") {
+                            .Ok(loaded) => { v = loaded },
+                            .Err(why) => {
+                                return .Some(Stop { out: "", err: "jq: Bad JSON in --$name ${args[i + 1]} ${args[i + 2]}: $why\n", status: 2 })
+                            },
+                        }
+                    }
+                    c.named = h.set_key(c.named, key, v)
+                }
+                i += 2
+            }
+            else if name == "help" { return .Some(Stop { out: "$USAGE$OPTIONS_HELP", err: "", status: 0 }) }
+            else if name == "version" { return .Some(Stop { out: "jq-$VERSION\n", err: "", status: 0 }) }
+            else if name == "build-configuration" { return .Some(Stop { out: "$BUILD\n", err: "", status: 0 }) }
+            else if long { return .Some(refuse("jq: Unknown option --$name")) }
+            else { return .Some(refuse("jq: Unknown option -${names[k - 1]}")) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn encode(cp: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_scalar(cp)
+    out
+}
+
+/// The long name of a one-letter option, or a name no option has.
+priv fn long_name(letter: str) -> str {
+    let letters = "srjcCMaSRnfLbehV"
+    let names = [
+        "slurp", "raw-output", "join-output", "compact-output", "color-output", "monochrome-output", "ascii-output", "sort-keys",
+        "raw-input", "null-input", "from-file", "library-path", "binary", "exit-status", "help", "version",
+    ]
+    for i in 0..names.len() { if letter.len() == 1 && letters.byte(i) == letter.byte(0) { return names[i].clone() } }
+    "?"
+}
+
+/// Applies `$JQ_COLORS`; answers false when jq would refuse it.
+priv fn set_colors(mut colors: Vec<str>, codes: str) -> bool {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let from = at
+        while at < codes.len() && ((codes.byte(at) >= '0' && codes.byte(at) <= '9') || codes.byte(at) == ';') { at += 1 }
+        let last = at == codes.len() || found.len() + 1 >= colors.len()
+        if last {
+            // An empty last color is ignored.
+            if at > from { found.push(codes[from..at].clone()) }
+            break
+        }
+        if codes.byte(at) != ':' { return false }
+        found.push(codes[from..at].clone())
+        at += 1
+    }
+    for i in 0..found.len() { colors[i] = "\x1b[${found[i]}m" }
+    true
+}

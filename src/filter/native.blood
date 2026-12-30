@@ -1,0 +1,704 @@
+/// Builtins implemented in Blood, with the results and messages of jq's `builtin.c`.
+namespace jqb.filter
+
+/// Names with their argument count. A function's number is its position here.
+const NATIVES: [(str, u64); 74] = [
+    ("_negate", 0), ("error", 0), ("tojson", 0), ("fromjson", 0), ("tonumber", 0), ("toboolean", 0), ("tostring", 0),
+    ("keys", 0), ("keys_unsorted", 0), ("startswith", 1), ("endswith", 1), ("split", 1), ("explode", 0), ("implode", 0),
+    ("_strindices", 1), ("trim", 0), ("ltrim", 0), ("rtrim", 0), ("setpath", 2), ("getpath", 1), ("delpaths", 1), ("has", 1),
+    ("contains", 1), ("length", 0), ("utf8bytelength", 0), ("type", 0), ("isinfinite", 0), ("isnan", 0), ("isnormal", 0),
+    ("infinite", 0), ("nan", 0), ("sort", 0), ("_sort_by_impl", 1), ("_group_by_impl", 1), ("unique", 0),
+    ("_unique_by_impl", 1), ("bsearch", 1), ("min", 0), ("max", 0), ("_min_by_impl", 1), ("_max_by_impl", 1), ("format", 1),
+    ("env", 0), ("halt", 0), ("halt_error", 1), ("input", 0), ("debug", 0), ("stderr", 0), ("have_decnum", 0),
+    ("have_literal_numbers", 0), ("input_filename", 0), ("input_line_number", 0), ("fma", 3), ("builtins", 0), ("_match_impl", 3), ("now", 0), ("gmtime", 0), ("localtime", 0), ("mktime", 0),
+    ("strftime", 1), ("strflocaltime", 1), ("strptime", 1), ("frexp", 0), ("modf", 0), ("modulemeta", 0),
+    ("get_search_list", 0), ("get_prog_origin", 0), ("get_jq_origin", 0),
+    ("add", 0), ("join", 1), ("ascii_downcase", 0), ("ascii_upcase", 0), ("to_entries", 0), ("from_entries", 0),
+]
+
+/// Natives that show or change something other runs also use: the inputs, the messages, the exit, and
+/// the C runtime's settings.
+priv const ENTANGLED: Vec<str> = [
+    "halt", "halt_error", "input", "debug", "stderr", "input_filename", "input_line_number", "gmtime", "localtime", "mktime", "strftime", "strflocaltime",
+    "strptime", "modulemeta",
+]
+
+/// Whether runs of the program on different inputs cannot affect each other.
+pub fn Compiler.is_independent(c: Compiler) -> bool {
+    for i in c.code { if i.code == .Native && i.a.to_u64() < NATIVES.len() && ENTANGLED.contains(NATIVES[i.a.to_u64()].0) { return false } }
+    true
+}
+
+/// Functions of one number, numbered after `NATIVES`.
+const MATH: [str; 37] = [
+    "floor", "sqrt", "ceil", "round", "trunc", "fabs", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "sin", "cos",
+    "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "cbrt", "rint", "nearbyint", "logb", "erf",
+    "erfc", "lgamma", "tgamma", "j0", "j1", "y0", "y1",
+]
+
+/// Functions of two numbers, numbered after `MATH`.
+const MATH2: [str; 15] = [
+    "pow", "atan2", "fmin", "fmax", "fmod", "hypot", "copysign", "fdim", "nextafter", "nexttoward", "remainder", "ldexp",
+    "scalbln", "jn", "yn",
+]
+
+/// Functions jq names but its Windows build lacks, numbered after `MATH2`.
+const ABSENT: [(str, u64); 6] = [("exp10", 0), ("gamma", 0), ("significand", 0), ("lgamma_r", 0), ("drem", 2), ("scalb", 2)]
+pub fn native_id(name: str, arity: u64) -> u32 {
+    for i in 0..NATIVES.len() {
+        if NATIVES[i].1 == arity && NATIVES[i].0 == name { return i.to_u32() }
+    }
+    let from = NATIVES.len()
+    if arity == 0 { for i in 0..MATH.len() { if MATH[i] == name { return (from + i).to_u32() } } }
+    from += MATH.len()
+    if arity == 2 { for i in 0..MATH2.len() { if MATH2[i] == name { return (from + i).to_u32() } } }
+    from += MATH2.len()
+    for i in 0..ABSENT.len() { if ABSENT[i].1 == arity && ABSENT[i].0 == name { return (from + i).to_u32() } }
+    NONE
+}
+
+priv fn math(which: u64, x: f64) -> f64 needs { Crt } {
+    match which {
+        0 => x.floor(), 1 => x.sqrt(), 2 => x.ceil(), 3 => x.round(), 4 => x.trunc(), 5 => x.abs(), 6 => Crt.exp(x),
+        7 => Crt.exp2(x), 8 => Crt.expm1(x), 9 => Crt.log(x), 10 => Crt.log2(x), 11 => Crt.log10(x), 12 => Crt.log1p(x),
+        13 => Crt.sin(x), 14 => Crt.cos(x), 15 => Crt.tan(x), 16 => Crt.asin(x), 17 => Crt.acos(x), 18 => Crt.atan(x),
+        19 => Crt.sinh(x), 20 => Crt.cosh(x), 21 => Crt.tanh(x), 22 => Crt.asinh(x), 23 => Crt.acosh(x), 24 => Crt.atanh(x),
+        25 => Crt.cbrt(x), 26 | 27 => x.round_ties_even(), 28 => Crt.logb(x), 29 => Crt.erf(x), 30 => Crt.erfc(x),
+        31 => log_gamma(x), 32 => Crt.tgamma(x), 33 => Crt.j0(x), 34 => Crt.j1(x), 35 => Crt.y0(x), _ => Crt.y1(x),
+    }
+}
+
+/// The logarithm of gamma as in the Cephes library, whose code jq's build carries; the C runtime
+/// rounds the last digits otherwise.
+priv fn log_gamma(x: f64) -> f64 needs { Crt } {
+    if x != x { return x }
+    if std.f64.is_infinite(x) { return std.f64.INFINITY }
+    if x < -34.0 {
+        let q = -x
+        let w = log_gamma(q)
+        let p = q.floor()
+        if p == q { return std.f64.INFINITY }
+        let z = q - p
+        if z > 0.5 {
+            p += 1.0
+            z = p - q
+        }
+        z = q * Crt.sin(3.141592653589793 * z)
+        return if z == 0.0 { std.f64.INFINITY } else { 1.1447298858494002 - Crt.log(z) - w }
+    }
+    if x < 13.0 {
+        let z: f64 = 1.0
+        let p: f64 = 0.0
+        let u = x
+        while u >= 3.0 {
+            p -= 1.0
+            u = x + p
+            z *= u
+        }
+        while u < 2.0 {
+            if u == 0.0 { return std.f64.INFINITY }
+            z /= u
+            p += 1.0
+            u = x + p
+        }
+        if u == 2.0 { return Crt.log(z.abs()) }
+        let y = x + (p - 2.0)
+        let over = polynomial(y, [-1378.2515256912086, -38801.631513463784, -331612.9927388712, -1162370.974927623, -1721737.0082083966, -853555.6642457654])
+        let under = polynomial(y, [1.0, -351.81570143652345, -17064.210665188115, -220528.59055385445, -1139334.4436798252, -2532523.0717758294, -2018891.4143353277])
+        return Crt.log(z.abs()) + y * over / under
+    }
+    if x > 2.556348e305 { return std.f64.INFINITY }
+    let q = (x - 0.5) * Crt.log(x) - x + 0.9189385332046728
+    if x > 1.0e8 { return q }
+    let p = 1.0 / (x * x)
+    if x >= 1000.0 { return q + ((0.0007936507936507937 * p - 0.002777777777777778) * p + 0.08333333333333333) / x }
+    q + polynomial(p, [0.0008116141674705085, -0.0005950619042843014, 0.0007936503404577169, -0.002777777777300997, 0.08333333333333319]) / x
+}
+
+priv fn polynomial(x: f64, terms: [f64]) -> f64 {
+    let v: f64 = 0.0
+    for t in terms { v = v * x + t }
+    v
+}
+
+priv fn math2(which: u64, x: f64, y: f64) -> f64 needs { Crt } {
+    match which {
+        0 => Crt.pow(x, y), 1 => Crt.atan2(x, y), 2 => std.f64.min(x, y), 3 => std.f64.max(x, y), 4 => Crt.fmod(x, y),
+        5 => Crt.hypot(x, y), 6 => std.f64.copysign(x, y), 7 => Crt.fdim(x, y), 8 | 9 => Crt.nextafter(x, y),
+        10 => Crt.remainder(x, y), 11 | 12 => Crt.ldexp(x, c_int(y)), 13 => Crt.jn(c_int(x), y), _ => Crt.yn(c_int(x), y),
+    }
+}
+priv fn number(x: f64) -> jqb.json.Val { jqb.json.of_f64(x) }
+
+priv fn is_nan_value(h: jqb.json.Heap, v: jqb.json.Val) -> bool {
+    let x = h.f64_of(v)
+    x != x
+}
+
+/// Runs native `id` on input `v` with arguments `a`, `b` and `c`.
+pub fn Machine.native(mut m: Machine, id: u32, v: jqb.json.Val, a: jqb.json.Val, b: jqb.json.Val, c: jqb.json.Val) -> jqb.json.Val needs { Crt, std.sys.Fs } {
+    let k = v.kind()
+    if id.to_u64() >= NATIVES.len() {
+        let which = id.to_u64() - NATIVES.len()
+        if which < MATH.len() {
+            if k != jqb.json.NUMBER { return m.h.type_error(v, "number required") }
+            return number(math(which, m.h.f64_of(v)))
+        }
+        which -= MATH.len()
+        if which < MATH2.len() {
+            for x in [a, b] { if x.kind() != jqb.json.NUMBER { return m.h.type_error(x, "number required") } }
+            return number(math2(which, m.h.f64_of(a), m.h.f64_of(b)))
+        }
+        let (name, arity) = ABSENT[which - MATH2.len()]
+        return m.h.fail_with("Error: $name/$arity not found at build time")
+    }
+    match id {
+        0 => {
+            if k != jqb.json.NUMBER { return m.h.type_error(v, "cannot be negated") }
+            if !v.is_literal() { return number(-m.h.f64_of(v)) }
+            m.sign_literal(v, false)
+        },
+        1 => m.h.raise(v),
+        2 => m.dump_text(v),
+        3 => {
+            if k != jqb.json.STRING { return m.h.type_error(v, "only strings can be parsed") }
+            m.h.parse_text(v.bits, v.bits + v.size())
+        },
+        4 => {
+            if k == jqb.json.NUMBER { return v }
+            if k == jqb.json.STRING && std.bytes.find_byte(m.h.bytes(v), 0, v.size(), 0) == v.size() {
+                if m.h.number(v.bits, v.bits + v.size()) is .Some(r) { return r }
+            }
+            m.h.type_error(v, "cannot be parsed as a number")
+        },
+        5 => {
+            if k == jqb.json.TRUE || k == jqb.json.FALSE { return v }
+            if k == jqb.json.STRING {
+                if m.h.bytes(v) == b"true" { return jqb.json.of_bool(true) }
+                if m.h.bytes(v) == b"false" { return jqb.json.of_bool(false) }
+            }
+            m.h.type_error(v, "cannot be parsed as a boolean")
+        },
+        6 => m.to_text(v),
+        7 | 8 => {
+            if k != jqb.json.OBJECT && k != jqb.json.ARRAY { return m.h.type_error(v, "has no keys") }
+            m.h.keys(v, id == 7)
+        },
+        9 | 10 => {
+            if k != jqb.json.STRING || a.kind() != jqb.json.STRING {
+                return m.h.fail_with(if id == 9 { "startswith() requires string inputs" } else { "endswith() requires string inputs" })
+            }
+            if a.size() > v.size() { return jqb.json.of_bool(false) }
+            let at = if id == 9 { v.bits } else { v.bits + v.size() - a.size() }
+            jqb.json.of_bool(m.h.text.view_range(at, at + a.size()) == m.h.bytes(a))
+        },
+        11 => {
+            if k != jqb.json.STRING || a.kind() != jqb.json.STRING { return m.h.fail_with("split input and separator must be strings") }
+            m.h.split_text(v, a)
+        },
+        12 => {
+            if k != jqb.json.STRING { return m.h.fail_with("explode input must be a string") }
+            let text = std.text.from_utf8_lossy(m.h.bytes(v))
+            let out: Vec<jqb.json.Val> = []
+            for cp in text.chars() { out.push(number(cp.to_f64())) }
+            m.h.array_of(out)
+        },
+        13 => m.implode(v),
+        14 => {
+            if k != jqb.json.STRING { return m.h.type_error(v, "cannot be searched, as it is not a string") }
+            if a.kind() != jqb.json.STRING { return m.h.type_error(a, "is not a string") }
+            m.text_positions(v, a)
+        },
+        15 => m.trim(v, true, true),
+        16 => m.trim(v, true, false),
+        17 => m.trim(v, false, true),
+        18 => m.h.update_path(v, a, b),
+        19 => m.track_path(v, a),
+        20 => m.h.delete_paths(v, a),
+        21 => m.has(v, a),
+        22 => {
+            if k != a.kind() && !(k <= jqb.json.TRUE && k > jqb.json.NULL && a.kind() == k) {
+                return m.h.type_error2(v, a, "cannot have their containment checked")
+            }
+            let r = m.h.contains(v, a, 0)
+            if r < 0 { m.h.fail_with("Containment check too deep") } else { jqb.json.of_bool(r == 1) }
+        },
+        23 => {
+            if k == jqb.json.ARRAY || k == jqb.json.OBJECT { return number(v.size().to_f64()) }
+            if k == jqb.json.STRING { return number(m.h.codepoints(v).to_f64()) }
+            if k == jqb.json.NULL { return number(0.0) }
+            if k != jqb.json.NUMBER { return m.h.type_error(v, "has no length") }
+            if v.is_literal() {
+                // jq answers a new number, which no longer stands for the input in a path.
+                let r = m.sign_literal(v, true)
+                return if m.path.kind() == jqb.json.ARRAY && r.bits == v.bits { m.fresh_literal(v) } else { r }
+            } else { number(m.h.f64_of(v).abs()) }
+        },
+        24 => if k == jqb.json.STRING { number(v.size().to_f64()) } else { m.h.type_error(v, "only strings have UTF-8 byte length") },
+        25 => m.names[NAME_KINDS + k],
+        26 | 27 | 28 => {
+            if k != jqb.json.NUMBER { return m.h.type_error(v, "number required") }
+            let x = m.h.f64_of(v)
+            jqb.json.of_bool(if id == 26 { std.f64.is_infinite(x) } else if id == 27 { x != x } else { std.f64.is_finite(x) && x.abs() >= 2.2250738585072014e-308 })
+        },
+        29 => number(std.f64.INFINITY),
+        30 => number(std.f64.NAN),
+        31 | 34 | 37 | 38 => {
+            if id >= 37 { return m.extreme(v, v, id == 37) }
+            if k != jqb.json.ARRAY { return m.h.type_error(v, "cannot be sorted, as it is not an array") }
+            m.sorted(v, v, if id == 31 { 0 } else { 2 })
+        },
+        32 | 33 | 35 => {
+            if k != jqb.json.ARRAY || a.kind() != jqb.json.ARRAY || v.size() != a.size() {
+                return m.h.type_error2(v, a, "cannot be sorted, as they are not both arrays")
+            }
+            m.sorted(v, a, if id == 32 { 0 } else if id == 33 { 1 } else { 2 })
+        },
+        36 => {
+            if k != jqb.json.ARRAY { return m.h.type_error(v, "cannot be searched from") }
+            let from: u64 = 0
+            let to = v.size()
+            while from < to {
+                let mid = from + (to - from) / 2
+                let r = m.h.compare(a, m.h.cells[v.bits + mid], 0)
+                if r == jqb.json.TOO_DEEP { return m.h.fail_with("Comparison too deep") }
+                if r == 0 { return number(mid.to_f64()) }
+                if r < 0 { to = mid } else { from = mid + 1 }
+            }
+            number(-1.0 - from.to_f64())
+        },
+        39 | 40 => m.extreme(v, a, id == 39),
+        41 => m.format(v, a),
+        42 => m.env,
+        43 => {
+            m.halted = true
+            m.exit_code = jqb.json.of_kind(jqb.json.INVALID)
+            m.exit_message = jqb.json.of_kind(jqb.json.INVALID)
+            v
+        },
+        44 => {
+            if a.kind() != jqb.json.NUMBER { return m.h.type_error(v, "halt_error/1: number required") }
+            m.halted = true
+            m.exit_code = a
+            m.exit_message = v
+            v
+        },
+        45 => m.next_input(),
+        46 => {
+            let label = m.h.string("DEBUG:")
+            let shown = m.h.array_of([label, v])
+            jqb.json.push_value(mut m.stderr, mut m.h, shown, m.debug_style)
+            m.stderr.push_byte('\n')
+            v
+        },
+        47 => {
+            if k == jqb.json.STRING { m.stderr.push_bytes(m.h.bytes(v)) } else { m.push_diagnostic(v) }
+            v
+        },
+        48 | 49 => jqb.json.of_bool(true),
+        50 => m.input_name(),
+        51 => number(m.input_line().to_f64()),
+        52 => {
+            for x in [a, b, c] { if x.kind() != jqb.json.NUMBER { return m.h.type_error(x, "number required") } }
+            number(std.f64.fma(m.h.f64_of(a), m.h.f64_of(b), m.h.f64_of(c)))
+        },
+        54 => m.match_regex(v, a, b, c.kind() == jqb.json.TRUE),
+        55 => m.now(),
+        56 | 57 => m.break_time(v, id == 57),
+        58 => m.make_time(v),
+        59 | 60 => m.format_time(v, a, id == 60),
+        61 => m.parse_time(v, a),
+        62 | 63 => {
+            if k != jqb.json.NUMBER { return m.h.type_error(v, "number required") }
+            let x = m.h.f64_of(v)
+            let e: i32 = 0
+            let whole: f64 = 0.0
+            let part = if id == 62 { Crt.frexp(x, mut e) } else { Crt.modf(x, mut whole) }
+            m.h.array_of([number(part), number(if id == 62 { e.to_f64() } else { whole })])
+        },
+        64 => m.module_metadata(v),
+        65 => m.search_list(),
+        66 => m.h.string(std.bytes.of_str(m.paths.program)),
+        67 => m.h.string(std.bytes.of_str(m.paths.binary)),
+        68 => m.sum(v),
+        69 => m.join(v, a),
+        70 | 71 => m.change_case(v, id == 71),
+        72 => m.to_entries(v),
+        73 => m.from_entries(v),
+        _ => m.builtin_names(),
+    }
+}
+
+priv fn Machine.builtin_names(mut m: Machine) -> jqb.json.Val {
+    let out: Vec<jqb.json.Val> = []
+    for line in LISTED { for n in line.split(" ") { out.push(m.h.string(std.bytes.of_str(n))) } }
+    m.h.array_of(out)
+}
+
+priv fn Machine.push_diagnostic(mut m: Machine, v: jqb.json.Val) {
+    let text = m.h.dump(v)
+    m.stderr.push_bytes(text)
+}
+
+/// A literal negated, or made positive, without losing digits.
+priv fn Machine.sign_literal(mut m: Machine, v: jqb.json.Val, positive: bool) -> jqb.json.Val {
+    let tag = jqb.json.NUMBER | jqb.json.LITERAL
+    if m.h.text.byte(v.bits) == '-' { return jqb.json.of_range(tag, v.bits + 1, v.size() - 1) }
+    if positive { return v }
+    // decNumber never produces a negative zero here.
+    if m.h.f64_of(v) == 0.0 { return if m.path.kind() == jqb.json.ARRAY { m.fresh_literal(v) } else { v } }
+    let at = m.h.text.len()
+    m.h.text.push_byte('-')
+    let end = m.h.text.len()
+    m.h.text.resize(end + v.size(), 0)
+    m.h.text.copy_within(end, v.bits, v.size())
+    jqb.json.of_range(tag, at, v.size() + 1)
+}
+
+priv fn Machine.fresh_literal(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    let digits = m.h.bytes(v).to_vec()
+    let copy = m.h.string(digits)
+    jqb.json.of_range(jqb.json.NUMBER | jqb.json.LITERAL, copy.bits, v.size())
+}
+
+priv fn Machine.dump_text(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    let text = m.h.dump(v)
+    m.h.string(text)
+}
+
+priv fn Machine.to_text(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    if v.kind() == jqb.json.STRING { v } else { m.dump_text(v) }
+}
+
+pub fn Machine.has(mut m: Machine, v: jqb.json.Val, key: jqb.json.Val) -> jqb.json.Val {
+    let k = v.kind()
+    if k == jqb.json.NULL { return jqb.json.of_bool(false) }
+    if k == jqb.json.OBJECT && key.kind() == jqb.json.STRING { return jqb.json.of_bool(m.h.find(v, key) < v.size()) }
+    if k == jqb.json.ARRAY && key.kind() == jqb.json.NUMBER {
+        let x = m.h.f64_of(key)
+        if x != x { return jqb.json.of_bool(false) }
+        let i = jqb.json.clamp_i32(x)
+        return jqb.json.of_bool(i >= 0 && i < v.size().to_i64())
+    }
+    m.h.fail_with("Cannot check whether ${jqb.json.kind_name(v)} has a ${jqb.json.kind_name(key)} key")
+}
+
+priv fn Machine.implode(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    if v.kind() != jqb.json.ARRAY { return m.h.fail_with("implode input must be an array") }
+    let out = std.bytes.Bytes.with_capacity(v.size())
+    for i in 0..v.size() {
+        let x = m.h.cells[v.bits + i]
+        if x.kind() != jqb.json.NUMBER || is_nan_value(m.h, x) {
+            return m.h.type_error(x, "can't be imploded, unicode codepoint needs to be numeric")
+        }
+        let cp = jqb.json.clamp_i32(m.h.f64_of(x))
+        if cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { cp = 0xfffd }
+        out.push_scalar(cp.to_u32())
+    }
+    m.h.string(out)
+}
+
+priv fn Machine.text_positions(mut m: Machine, v: jqb.json.Val, part: jqb.json.Val) -> jqb.json.Val {
+    let out: Vec<jqb.json.Val> = []
+    if part.size() > 0 {
+        let end = v.bits + v.size()
+        let at = v.bits
+        let counted = v.bits
+        let n: u64 = 0
+        loop {
+            at = std.bytes.find(m.h.text.view_of(), at, end, m.h.bytes(part))
+            if at >= end { break }
+            while counted < at {
+                if m.h.text.byte(counted) & 0xc0 != 0x80 { n += 1 }
+                counted += 1
+            }
+            out.push(number(n.to_f64()))
+            at += 1
+        }
+    }
+    m.h.array_of(out)
+}
+
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 0x20 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn Machine.trim(mut m: Machine, v: jqb.json.Val, left: bool, right: bool) -> jqb.json.Val {
+    if v.kind() != jqb.json.STRING { return m.h.fail_with("trim input must be a string") }
+    let from = v.bits
+    let to = v.bits + v.size()
+    while left && from < to {
+        let n: u64 = 1
+        while from + n < to && m.h.text.byte(from + n) & 0xc0 == 0x80 { n += 1 }
+        if !is_space(m.codepoint(from, from + n)) { break }
+        from += n
+    }
+    while right && from < to {
+        let n: u64 = 1
+        while to - n > from && m.h.text.byte(to - n) & 0xc0 == 0x80 { n += 1 }
+        if !is_space(m.codepoint(to - n, to)) { break }
+        to -= n
+    }
+    jqb.json.of_range(jqb.json.STRING | (v.meta & jqb.json.PLAIN), from, to - from)
+}
+
+priv fn Machine.codepoint(m: Machine, from: u64, to: u64) -> u32 {
+    let first = m.h.text.byte(from).to_u32()
+    if to - from == 1 { return first }
+    let cp = first & (0xff >> (to - from + 1).to_u32())
+    for i in from + 1..to { cp = (cp << 6) | (m.h.text.byte(i) & 0x3f).to_u32() }
+    cp
+}
+
+/// `v` ordered by the matching `keys`: 0 sorts, 1 groups equal keys, 2 keeps the first of each.
+priv fn Machine.sorted(mut m: Machine, v: jqb.json.Val, keys: jqb.json.Val, mode: u64) -> jqb.json.Val {
+    let order: Vec<u64> = []
+    for i in 0..v.size() { order.push(i) }
+    let deep = false
+    order.sort_by() { (x: u64, y: u64) -> Ordering =>
+        let r = m.h.compare(m.h.cells[keys.bits + x], m.h.cells[keys.bits + y], 0)
+        if r == jqb.json.TOO_DEEP { deep = true }
+        if r != 0 && r != jqb.json.TOO_DEEP { r.cmp(0) } else { x.cmp(y) }
+    }
+    if deep { return m.h.fail_with("Comparison too deep") }
+    for i in 1..order.len() {
+        // Only NaN sorts before what sorts before it. Then the order depends on jq's algorithm.
+        if m.h.compare(m.h.cells[keys.bits + order[i]], m.h.cells[keys.bits + order[i - 1]], 0) < 0 {
+            for k in 0..order.len() { order[k] = k }
+            m.sort_as_crt(mut order, keys.bits)
+            break
+        }
+    }
+    let out: Vec<jqb.json.Val> = []
+    let group: Vec<jqb.json.Val> = []
+    for i in 0..order.len() {
+        let item = m.h.cells[v.bits + order[i]]
+        if mode == 0 {
+            out.push(item)
+            continue
+        }
+        let same: i64 = 0
+        if i > 0 { same = m.h.equal(m.h.cells[keys.bits + order[i - 1]], m.h.cells[keys.bits + order[i]], 0) }
+        if same < 0 { return m.h.fail_with("Equality check too deep") }
+        if mode == 2 {
+            if same == 0 { out.push(item) }
+        } else {
+            if same == 0 && i > 0 {
+                out.push(m.h.array_of(group))
+                group.clear()
+            }
+            group.push(item)
+        }
+    }
+    if group.len() > 0 { out.push(m.h.array_of(group)) }
+    m.h.array_of(out)
+}
+
+priv fn Machine.before(m: Machine, keys: u64, x: u64, y: u64) -> i64 {
+    let r = m.h.compare(m.h.cells[keys + x], m.h.cells[keys + y], 0)
+    if r != 0 { r } else { x.to_i64() - y.to_i64() }
+}
+
+/// Sorts key positions with the steps of the C runtime's `qsort`, for keys without a real order.
+priv fn Machine.sort_as_crt(m: Machine, mut d: Vec<u64>, keys: u64) {
+    let work: Vec<(i64, i64)> = [(0, d.len().to_i64() - 1)]
+    while work.len() > 0 {
+        let (low, high) = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        let size = high - low + 1
+        if size <= 8 {
+            while high > low {
+                let most = low
+                for p in low + 1..high + 1 { if m.before(keys, d[p.to_u64()], d[most.to_u64()]) > 0 { most = p } }
+                exchange(mut d, most, high)
+                high -= 1
+            }
+            continue
+        }
+        let mid = low + size / 2
+        if m.before(keys, d[low.to_u64()], d[mid.to_u64()]) > 0 { exchange(mut d, low, mid) }
+        if m.before(keys, d[low.to_u64()], d[high.to_u64()]) > 0 { exchange(mut d, low, high) }
+        if m.before(keys, d[mid.to_u64()], d[high.to_u64()]) > 0 { exchange(mut d, mid, high) }
+        let left = low
+        let right = high
+        loop {
+            if mid > left {
+                left += 1
+                while left < mid && m.before(keys, d[left.to_u64()], d[mid.to_u64()]) <= 0 { left += 1 }
+            }
+            if mid <= left {
+                left += 1
+                while left <= high && m.before(keys, d[left.to_u64()], d[mid.to_u64()]) <= 0 { left += 1 }
+            }
+            right -= 1
+            while right > mid && m.before(keys, d[right.to_u64()], d[mid.to_u64()]) > 0 { right -= 1 }
+            if right < left { break }
+            exchange(mut d, left, right)
+            if mid == right { mid = left }
+        }
+        right += 1
+        if mid < right {
+            right -= 1
+            while right > mid && m.before(keys, d[right.to_u64()], d[mid.to_u64()]) == 0 { right -= 1 }
+        }
+        if mid >= right {
+            right -= 1
+            while right > low && m.before(keys, d[right.to_u64()], d[mid.to_u64()]) == 0 { right -= 1 }
+        }
+        // The smaller part goes first, so it is pushed last.
+        let first = (low, right)
+        let second = (left, high)
+        if right - low >= high - left {
+            if low < right { work.push(first) }
+            if left < high { work.push(second) }
+        } else {
+            if left < high { work.push(second) }
+            if low < right { work.push(first) }
+        }
+    }
+}
+
+priv fn exchange(mut d: Vec<u64>, i: i64, k: i64) {
+    let x = d[i.to_u64()]
+    d[i.to_u64()] = d[k.to_u64()]
+    d[k.to_u64()] = x
+}
+
+priv fn Machine.extreme(mut m: Machine, v: jqb.json.Val, keys: jqb.json.Val, least: bool) -> jqb.json.Val {
+    if v.kind() != jqb.json.ARRAY || keys.kind() != jqb.json.ARRAY { return m.h.type_error2(v, keys, "cannot be iterated over") }
+    if v.size() != keys.size() { return m.h.type_error2(v, keys, "have wrong length") }
+    if v.size() == 0 { return jqb.json.of_kind(jqb.json.NULL) }
+    let best: u64 = 0
+    for i in 1..v.size() {
+        let r = m.h.compare(m.h.cells[keys.bits + i], m.h.cells[keys.bits + best], 0)
+        if r == jqb.json.TOO_DEEP { return m.h.fail_with("Comparison too deep") }
+        if (r < 0) == least { best = i }
+    }
+    m.h.cells[v.bits + best]
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, d: [u8], how: str) {
+    for c in d {
+        if c == 0 { out.push_str("\\0") }
+        else if how == "csv" && c == '"' { out.push_str("\"\"") }
+        else if how == "sh" && c == '\'' { out.push_str("'\\''") }
+        else if how == "tsv" && c == '\t' { out.push_str("\\t") }
+        else if how == "tsv" && c == '\n' { out.push_str("\\n") }
+        else if how == "tsv" && c == '\r' { out.push_str("\\r") }
+        else if how == "tsv" && c == '\\' { out.push_str("\\\\") }
+        else if how == "html" && c == '&' { out.push_str("&amp;") }
+        else if how == "html" && c == '<' { out.push_str("&lt;") }
+        else if how == "html" && c == '>' { out.push_str("&gt;") }
+        else if how == "html" && c == '\'' { out.push_str("&apos;") }
+        else if how == "html" && c == '"' { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+    }
+}
+
+const BASE64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn Machine.format(mut m: Machine, v: jqb.json.Val, name: jqb.json.Val) -> jqb.json.Val {
+    if name.kind() != jqb.json.STRING { return m.h.type_error(name, "is not a valid format") }
+    let how = std.text.from_utf8_lossy(m.h.bytes(name))
+    if how == "json" { return m.dump_text(v) }
+    if how == "text" { return m.to_text(v) }
+    let out = std.bytes.Bytes.new()
+    if how == "csv" || how == "tsv" || how == "sh" {
+        let shell = how == "sh"
+        let row = v
+        if v.kind() != jqb.json.ARRAY {
+            if !shell { return m.h.type_error(v, "cannot be $how-formatted, only array") }
+            row = m.h.array_of([v])
+        }
+        let quote: str = if shell { "'" } else if how == "csv" { "\"" } else { "" }
+        for i in 0..row.size() {
+            if i > 0 { out.push_str(if shell { " " } else if how == "csv" { "," } else { "\t" }) }
+            let x = m.h.cells[row.bits + i]
+            let k = x.kind()
+            if k == jqb.json.STRING {
+                out.push_str(quote)
+                push_escaped(mut out, m.h.bytes(x), how)
+                out.push_str(quote)
+            } else if k == jqb.json.ARRAY || k == jqb.json.OBJECT {
+                return m.h.type_error(x, if shell { "can not be escaped for shell" } else { "is not valid in a csv row" })
+            } else if shell || !(k == jqb.json.NULL || (k == jqb.json.NUMBER && is_nan_value(m.h, x))) {
+                let text = m.h.dump(x)
+                out.push_bytes(text)
+            }
+        }
+        return m.h.string(out)
+    }
+    if !(how == "html" || how == "uri" || how == "urid" || how == "base64" || how == "base64d") {
+        return m.h.fail_with("$how is not a valid format")
+    }
+    let text = m.to_text(v)
+    let d = m.h.bytes(text)
+    if how == "html" {
+        push_escaped(mut out, d, how)
+    } else if how == "uri" {
+        for c in d {
+            if in_name(c) || c == '-' || c == '.' || c == '~' {
+                out.push_byte(c)
+            } else {
+                out.push_byte('%')
+                out.push_hex(c.to_u64(), 2, .Upper)
+            }
+        }
+    } else if how == "urid" {
+        let i: u64 = 0
+        let ok = true
+        while i < d.len() && ok {
+            if d[i] != '%' {
+                out.push_byte(d[i])
+                i += 1
+            } else {
+                ok = i + 2 < d.len() && hex_digit(d[i + 1]) < 16 && hex_digit(d[i + 2]) < 16
+                if ok { out.push_byte(hex_digit(d[i + 1]) * 16 + hex_digit(d[i + 2])) }
+                i += 3
+            }
+        }
+        if ok { ok = try { std.bytes.validate_utf8(out)?; true } catch { std.Malformed { .. } => false } }
+        if !ok { return m.h.type_error(text, "is not a valid uri encoding") }
+    } else if how == "base64" {
+        let i: u64 = 0
+        while i < d.len() {
+            let n = std.num.min(3, d.len() - i)
+            let code: u32 = 0
+            for j in 0..3 { code = (code << 8) | (if j < n { d[i + j].to_u32() } else { 0 }) }
+            for j in 0..4 { out.push_byte(if j > n { '=' } else { BASE64.byte(((code >> (18 - j * 6).to_u32()) & 0x3f).to_u64()) }) }
+            i += 3
+        }
+    } else {
+        let code: u32 = 0
+        let have: u64 = 0
+        for c in d {
+            if c == '=' { break }
+            let digit = std.bytes.find_byte(std.bytes.of_str(BASE64), 0, 64, c)
+            if digit == 64 { return m.h.type_error(text, "is not valid base64 data") }
+            code = (code << 6) | digit.to_u32()
+            have += 1
+            if have == 4 {
+                out.push_byte((code >> 16).to_u8())
+                out.push_byte((code >> 8).to_u8())
+                out.push_byte(code.to_u8())
+                have = 0
+                code = 0
+            }
+        }
+        if have == 1 { return m.h.type_error(text, "trailing base64 byte found") }
+        if have == 3 {
+            out.push_byte((code >> 10).to_u8())
+            out.push_byte((code >> 2).to_u8())
+        }
+        if have == 2 { out.push_byte((code >> 4).to_u8()) }
+        let fixed = std.bytes.Bytes.new()
+        jqb.json.push_repaired(mut fixed, out, 0, out.len())
+        return m.h.string(fixed)
+    }
+    m.h.string(out)
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 }
+}

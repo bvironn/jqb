@@ -1,0 +1,666 @@
+/// The filter parser: Bison's LALR driver over jq's own tables, so the grammar, its error messages
+/// and its error recovery match the reference.
+namespace jqb.filter
+
+/// Syntax tree operations. Fields `a` to `d` hold child nodes, names or numbers, as noted.
+@derive(Copy, Eq)
+pub enum Kind {
+    Identity,
+    /// a: constant
+    Const,
+    /// Raises constant a.
+    ErrorConst,
+    /// a: target, b: key, c: 1 when errors are suppressed
+    Index,
+    /// a: target, b: start, c: end, d: 1 when errors are suppressed
+    Slice,
+    /// a: target, c: 1 when errors are suppressed
+    Each,
+    Pipe, Comma, And, Or, Alternative,
+    /// a, b: operands, c: operator number
+    Binary,
+    /// a: path, b: value, c: operator number, or [[ALTERNATIVE]]
+    Update,
+    Negate, Collect,
+    /// a: pair list
+    Object,
+    /// a: key, b: value. In a list, c is the previous item.
+    Pair,
+    /// The value of `{"key"}`, read with the key on the stack.
+    KeyValue,
+    /// a: source, b: patterns, c: next node
+    Reduce, Foreach, Bind,
+    /// a: initial value, b: update, c: extraction
+    Steps,
+    /// a: condition, b: consequence, c: alternative
+    If,
+    /// a: body, b: handler or [[NONE]]
+    Try,
+    /// a: name, b: body
+    Label,
+    /// a: name
+    Break, Var, TakeVar,
+    /// a: name, b: argument list
+    Call,
+    /// a: name, b: parameter list, c: body
+    Def,
+    /// a: definition, b: body
+    With,
+    /// a: name, b: 1 for a `$$name` parameter
+    Param,
+    /// a: item, c: previous item
+    Item,
+    /// a: name
+    BindVar,
+    /// a: pattern list
+    BindArray, BindObject,
+    /// a: key node, b: pattern, d: name to bind to the whole value or [[NONE]]
+    BindKey,
+    /// a: constant metadata
+    Import,
+    /// a: imports, b: definitions, c: body or [[NONE]], d: module metadata constant or [[NONE]]
+    Program,
+}
+
+pub const NONE: u32 = 4294967295
+pub const ALTERNATIVE: u32 = 100
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// A syntax tree shared by every parsed source.
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub names: Vec<str>,
+    pub constants: Vec<jqb.json.Val>,
+}
+
+pub fn Tree.new() -> Tree { Tree { nodes: [], names: [], constants: [] } }
+
+@derive(Copy)
+priv struct Sem {
+    priv node: u32,
+    priv start: u64,
+    priv end: u64,
+}
+
+/// A source with the messages found so far.
+pub struct Source {
+    pub name: str,
+    pub text: Vec<u8>,
+    pub errors: Vec<str>,
+}
+
+pub fn Tree.name(mut t: Tree, text: [u8]) -> u32 {
+    let id = t.names.len().to_u32()
+    t.names.push(std.text.from_utf8_lossy(text))
+    id
+}
+
+pub fn Tree.node(mut t: Tree, kind: Kind, a: u32, b: u32, c: u32) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(Node { kind, a, b, c, d: NONE, start: 0, end: 0 })
+    id
+}
+
+pub fn Tree.constant(mut t: Tree, v: jqb.json.Val) -> u32 {
+    t.constants.push(v)
+    t.node(.Const, (t.constants.len() - 1).to_u32(), NONE, NONE)
+}
+
+/// Adds a message that quotes the source, as `locfile_locate` does.
+pub fn Source.report(mut s: Source, message: str, start: u64, end: u64) {
+    let n = s.text.len()
+    let from = std.num.min(start, n)
+    let line: u64 = 1
+    let offset: u64 = 0
+    for i in 0..from {
+        if s.text[i] == '\n' {
+            line += 1
+            offset = i + 1
+        }
+    }
+    let stop = std.bytes.find_byte(s.text, offset, n, '\n')
+    let last = std.num.min(end, std.num.max(stop, from + 1))
+    let column = from - offset + 1
+    let shown = std.text.from_utf8_lossy(s.text.view_range(offset, stop))
+    let out = "$message at ${s.name}, line $line, column $column:\n    $shown\n    "
+    for _ in offset..from { out.push(" ") }
+    for _ in from..last { out.push("^") }
+    s.errors.push(out)
+}
+
+priv fn syntax_message(state: i64, token: u64) -> str {
+    let out = "jq: error: syntax error, unexpected ${TOKEN_NAMES[token]}"
+    let base = PACT[state.to_u64()].to_i64()
+    if base == PACT_NONE { return out }
+    let expected: Vec<u64> = []
+    let x: i64 = if base < 0 { -base } else { 0 }
+    let limit = std.num.min(LAST - base + 1, TERMINALS)
+    while x < limit {
+        let i = (x + base).to_u64()
+        if CHECK[i].to_i64() == x && x != T_ERROR.to_i64() && TABLE[i].to_i64() != TABLE_ERROR { expected.push(x.to_u64()) }
+        x += 1
+    }
+    if expected.len() > 4 { return out }
+    for i in 0..expected.len() {
+        out.push(if i == 0 { ", expecting " } else { " or " })
+        out.push(TOKEN_NAMES[expected[i]])
+    }
+    out
+}
+
+pub struct Builder {
+    priv values: Vec<Sem>,
+    /// Range of the rule being reduced.
+    priv start: u64,
+    priv end: u64,
+    priv result: u32,
+}
+
+/// Parses `s` into `t`. Messages go to `s.errors`; the result is a `Program` node.
+pub fn parse(mut s: Source, mut t: Tree, mut h: jqb.json.Heap) -> u32 {
+    let l = Lexer.new(s.text)
+    let states: Vec<i64> = [0]
+    let b = Builder { values: [Sem { node: NONE, start: 0, end: 0 }], start: 0, end: 0, result: NONE }
+    let state: i64 = 0
+    let have = false
+    let token: u64 = 0
+    let value = NONE
+    let recovering: u64 = 0
+    loop {
+        if state == FINAL_STATE { return b.result }
+        let rule: i64 = 0
+        let action: i64 = 0
+        let base = PACT[state.to_u64()].to_i64()
+        if base != PACT_NONE {
+            if !have {
+                token = l.next()
+                value = token_value(mut s, mut t, mut h, l, token)
+                have = true
+            }
+            let i = base + token.to_i64()
+            if i >= 0 && i <= LAST && CHECK[i.to_u64()].to_i64() == token.to_i64() {
+                action = TABLE[i.to_u64()].to_i64()
+            }
+        }
+        if action > 0 {
+            if recovering > 0 { recovering -= 1 }
+            state = action
+            states.push(state)
+            b.values.push(Sem { node: value, start: l.start, end: l.end })
+            have = false
+            continue
+        }
+        if action != TABLE_ERROR { rule = if action < 0 { -action } else { DEFACT[state.to_u64()].to_i64() } }
+        if rule > 0 {
+            let size = R2[rule.to_u64()].to_u64()
+            let first = b.values.len() - size
+            if size > 0 {
+                b.start = b.values[first].start
+                b.end = b.values[b.values.len() - 1].end
+            } else {
+                b.start = b.values[first - 1].end
+                b.end = b.start
+            }
+            let node = b.reduce(rule, first, mut s, mut t, mut h)
+            b.values.truncate(first)
+            states.truncate(states.len() - size)
+            b.values.push(Sem { node, start: b.start, end: b.end })
+            let left = (R1[rule.to_u64()].to_i64() - TERMINALS).to_u64()
+            let top = states[states.len() - 1]
+            let i = PGOTO[left].to_i64() + top
+            state = if i >= 0 && i <= LAST && CHECK[i.to_u64()].to_i64() == top { TABLE[i.to_u64()].to_i64() } else { DEFGOTO[left].to_i64() }
+            states.push(state)
+            continue
+        }
+        // A syntax error: report it once, then drop states until one accepts `error`.
+        if recovering == 0 {
+            s.report(syntax_message(state, token), l.start, l.end)
+        }
+        let from = l.start
+        if recovering == 3 {
+            if token == T_END { return NONE }
+            have = false
+        }
+        recovering = 3
+        loop {
+            let i = PACT[state.to_u64()].to_i64()
+            if i != PACT_NONE {
+                i += T_ERROR.to_i64()
+                if i >= 0 && i <= LAST && CHECK[i.to_u64()].to_i64() == T_ERROR.to_i64() && TABLE[i.to_u64()].to_i64() > 0 {
+                    state = TABLE[i.to_u64()].to_i64()
+                    break
+                }
+            }
+            if states.len() == 1 { return NONE }
+            from = b.values[b.values.len() - 1].start
+            b.values.truncate(b.values.len() - 1)
+            states.truncate(states.len() - 1)
+            state = states[states.len() - 1]
+        }
+        states.push(state)
+        b.values.push(Sem { node: NONE, start: from, end: l.end })
+    }
+}
+
+priv fn token_value(mut s: Source, mut t: Tree, mut h: jqb.json.Heap, l: Lexer, token: u64) -> u32 {
+    let from = l.start
+    let to = l.end
+    if token == T_IDENT { return t.name(s.text.view_range(from, to)) }
+    if token == T_FIELD || token == T_BINDING || token == T_FORMAT { return t.name(s.text.view_range(from + 1, to)) }
+    if token != T_LITERAL && token != T_QQ_TEXT { return NONE }
+    let at = h.text.len()
+    let escaped = token == T_QQ_TEXT && s.text[from] == '\\'
+    if token == T_QQ_TEXT && !escaped {
+        jqb.json.push_repaired(mut h.text, s.text, from, to)
+        return t.constant(jqb.json.of_range(jqb.json.STRING, at, h.text.len() - at))
+    }
+    if escaped { h.text.push_byte('"') }
+    h.text.push_bytes(s.text.view_range(from, to))
+    if escaped { h.text.push_byte('"') }
+    let v = h.parse_text(at, h.text.len())
+    if v.kind() == jqb.json.INVALID {
+        s.report("jq: error: ${std.text.from_utf8_lossy(h.bytes(h.cells[v.bits]))}", from, to)
+        v = jqb.json.of_kind(jqb.json.NULL)
+    }
+    t.constant(v)
+}
+
+const OPERATORS: [jqb.json.Op; 11] = [.Add, .Subtract, .Multiply, .Divide, .Modulo, .Equal, .NotEqual, .Less, .Greater, .LessEqual, .GreaterEqual]
+
+pub fn operator(n: u32) -> jqb.json.Op { OPERATORS[n.to_u64()] }
+
+priv fn Tree.is_const(t: Tree, n: u32) -> bool { t.nodes[n.to_u64()].kind == .Const }
+
+pub fn Tree.value(t: Tree, n: u32) -> jqb.json.Val { t.constants[t.nodes[n.to_u64()].a.to_u64()] }
+
+/// A binary operation, computed now when both sides are constants.
+priv fn Tree.binary(mut t: Tree, mut h: jqb.json.Heap, a: u32, b: u32, op: u32) -> u32 {
+    if !t.is_const(a) || !t.is_const(b) { return t.node(.Binary, a, b, op) }
+    let r = h.binary(operator(op), t.value(a), t.value(b))
+    if r.kind() == jqb.json.INVALID {
+        t.constants.push(h.cells[r.bits])
+        return t.node(.ErrorConst, (t.constants.len() - 1).to_u32(), NONE, NONE)
+    }
+    t.constant(r)
+}
+
+priv fn Tree.text(mut t: Tree, mut h: jqb.json.Heap, name: u32) -> u32 {
+    let v = h.string(std.bytes.of_str(t.names[name.to_u64()]))
+    t.constant(v)
+}
+
+priv fn Tree.call(mut t: Tree, name: str, args: u32) -> u32 {
+    let id = t.name(std.bytes.of_str(name))
+    t.node(.Call, id, args, NONE)
+}
+
+priv fn Tree.located(mut t: Tree, n: u32, start: u64, end: u64) -> u32 {
+    t.nodes[n.to_u64()].start = start.to_u32()
+    t.nodes[n.to_u64()].end = end.to_u32()
+    n
+}
+
+/// The members of a list, first to last.
+pub fn Tree.items(t: Tree, list: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = list
+    while n != NONE {
+        out.push(n)
+        n = t.nodes[n.to_u64()].c
+    }
+    out.reverse()
+    out
+}
+
+/// Folds an object of constants, or answers [[NONE]].
+priv fn Tree.const_object(mut t: Tree, mut h: jqb.json.Heap, list: u32) -> u32 {
+    let r = jqb.json.of_range(jqb.json.OBJECT, 0, 0)
+    for p in t.items(list) {
+        let pair = t.nodes[p.to_u64()]
+        if !t.is_const(pair.a) || !t.is_const(pair.b) { return NONE }
+        let key = t.value(pair.a)
+        if key.kind() != jqb.json.STRING { return NONE }
+        r = h.set_key(r, key, t.value(pair.b))
+    }
+    t.constant(r)
+}
+
+/// Folds an array of constants, or answers [[NONE]].
+priv fn Tree.const_array(mut t: Tree, mut h: jqb.json.Heap, n: u32) -> u32 {
+    let found: Vec<jqb.json.Val> = []
+    let left = n
+    while t.nodes[left.to_u64()].kind == .Comma {
+        let node = t.nodes[left.to_u64()]
+        if !t.is_const(node.b) { return NONE }
+        found.push(t.value(node.b))
+        left = node.a
+    }
+    if !t.is_const(left) { return NONE }
+    found.push(t.value(left))
+    found.reverse()
+    let r = h.array_of(found)
+    t.constant(r)
+}
+
+priv fn Builder.at(b: Builder, first: u64, k: u64) -> u32 { b.values[first + k - 1].node }
+
+priv fn Builder.fail(b: Builder, mut s: Source, message: str) { s.report("jq: error: $message", b.start, b.end) }
+
+/// Checks a computed object key that is already constant.
+priv fn Builder.check_key(b: Builder, mut s: Source, t: Tree, mut h: jqb.json.Heap, sem: Sem) {
+    if t.is_const(sem.node) && t.value(sem.node).kind() != jqb.json.STRING {
+        let v = t.value(sem.node)
+        let shown = h.brief(v)
+        s.report("jq: error: Cannot use ${jqb.json.kind_name(v)} ($shown) as object key", sem.start, sem.end)
+    }
+}
+
+/// The metadata constant of `sem`, or [[NONE]] after reporting why it is unusable.
+priv fn metadata(mut s: Source, t: Tree, sem: Sem) -> u32 {
+    if !t.is_const(sem.node) {
+        s.report("jq: error: Module metadata must be constant", sem.start, sem.end)
+        return NONE
+    }
+    if t.value(sem.node).kind() != jqb.json.OBJECT {
+        s.report("jq: error: Module metadata must be an object", sem.start, sem.end)
+        return NONE
+    }
+    t.nodes[sem.node.to_u64()].a
+}
+
+priv fn import_node(mut t: Tree, mut h: jqb.json.Heap, path: u32, alias: u32, data: bool) -> u32 {
+    let r = jqb.json.of_range(jqb.json.OBJECT, 0, 0)
+    if alias != NONE {
+        let key = h.string("as")
+        let name = h.string(std.bytes.of_str(t.names[alias.to_u64()]))
+        r = h.set_key(r, key, name)
+    }
+    let data_key = h.string("is_data")
+    r = h.set_key(r, data_key, jqb.json.of_bool(data))
+    let path_key = h.string("relpath")
+    r = h.set_key(r, path_key, t.value(path))
+    t.constants.push(r)
+    t.node(.Import, (t.constants.len() - 1).to_u32(), NONE, NONE)
+}
+
+/// Builds the node for `rule`, whose symbols start at `first` on the value stack.
+priv fn Builder.reduce(mut b: Builder, rule: i64, first: u64, mut s: Source, mut t: Tree, mut h: jqb.json.Heap) -> u32 {
+    if rule >= 135 && rule <= 152 { return t.name(s.text.view_range(b.start, b.end)) }
+    if rule >= 22 && rule <= 37 {
+        // Each arithmetic operator has a plain and an updating rule.
+        let x = b.at(first, 1)
+        let y = b.at(first, 3)
+        let op: u32 = match rule {
+            22 | 23 => 0, 24 | 25 => 1, 26 | 27 => 2, 28 | 30 => 3, 29 | 31 => 4, 32 => 5, 33 => 6, 34 => 7, 35 => 8, 36 => 9, _ => 10,
+        }
+        let updates = rule == 23 || rule == 25 || rule == 27 || rule == 30 || rule == 31
+        return if updates { t.node(.Update, x, y, op) } else { t.binary(mut h, x, y, op) }
+    }
+    if rule >= 64 && rule <= 87 { return b.suffix(rule, first, mut s, mut t, mut h) }
+    let one = if R2[rule.to_u64()] > 0 { b.at(first, 1) } else { NONE }
+    match rule {
+        2 | 3 => {
+            let program = t.node(.Program, b.at(first, 2), NONE, NONE)
+            if rule == 2 { t.nodes[program.to_u64()].c = b.at(first, 3) } else { t.nodes[program.to_u64()].b = b.at(first, 3) }
+            t.nodes[program.to_u64()].d = one
+            b.result = program
+            program
+        },
+        4 | 6 | 8 | 153 => NONE,
+        5 => metadata(mut s, t, b.values[first + 1]),
+        7 | 9 => {
+            // Right recursive: this item goes in front, so it ends the chain of previous items.
+            let item = t.node(.Item, one, NONE, NONE)
+            let rest = b.at(first, 2)
+            if rest == NONE { return item }
+            let front = rest
+            while t.nodes[front.to_u64()].c != NONE { front = t.nodes[front.to_u64()].c }
+            t.nodes[front.to_u64()].c = item
+            rest
+        },
+        10 => t.node(.With, one, b.at(first, 2), NONE),
+        11 => t.node(.Bind, one, b.at(first, 3), b.at(first, 5)),
+        12 => t.node(.Label, b.at(first, 2), b.at(first, 4), NONE),
+        13 | 167 => t.node(.Pipe, one, b.at(first, 3), NONE),
+        14 => t.node(.Comma, one, b.at(first, 3), NONE),
+        16 => t.node(.Alternative, one, b.at(first, 3), NONE),
+        17 | 21 => {
+            let x = t.node(.Item, one, NONE, NONE)
+            let y = t.node(.Item, b.at(first, 3), NONE, x)
+            t.call(if rule == 17 { "_assign" } else { "_modify" }, y)
+        },
+        18 => t.node(.Or, one, b.at(first, 3), NONE),
+        19 => t.node(.And, one, b.at(first, 3), NONE),
+        20 => t.node(.Update, one, b.at(first, 3), ALTERNATIVE),
+        40 => {
+            let extra = metadata(mut s, t, b.values[first + 1])
+            if extra != NONE {
+                let c = t.nodes[one.to_u64()].a.to_u64()
+                t.constants[c] = h.merge(t.constants[extra.to_u64()], t.constants[c], false, 0)
+            }
+            one
+        },
+        41 => import_node(mut t, mut h, b.at(first, 2), b.at(first, 4), true),
+        42 => import_node(mut t, mut h, b.at(first, 2), b.at(first, 4), false),
+        43 => import_node(mut t, mut h, b.at(first, 2), NONE, false),
+        44 => {
+            if t.is_const(one) { return one }
+            b.fail(mut s, "Import path must be constant")
+            t.constant(jqb.json.of_range(jqb.json.STRING, 0, 0))
+        },
+        45 => t.node(.Def, b.at(first, 2), NONE, b.at(first, 4)),
+        46 => t.node(.Def, b.at(first, 2), b.at(first, 4), b.at(first, 7)),
+        47 => t.node(.Item, one, NONE, NONE),
+        48 | 115 | 125 | 127 => t.node(.Item, b.at(first, 3), NONE, one),
+        49 => t.node(.Param, one, 1, NONE),
+        50 => t.node(.Param, one, 0, NONE),
+        52 => t.name("text"),
+        53 => b.at(first, 2),
+        54 => t.constant(jqb.json.of_range(jqb.json.STRING, 0, 0)),
+        55 => t.binary(mut h, one, b.at(first, 2), 0),
+        56 => {
+            let format = t.format(mut h, b.values[first - 1].node, b.at(first, 3))
+            t.binary(mut h, one, format, 0)
+        },
+        57 => t.node(.If, b.at(first, 2), b.at(first, 4), b.at(first, 5)),
+        58 => b.at(first, 2),
+        59 | 60 => t.node(.Identity, NONE, NONE, NONE),
+        61 => t.call("recurse", NONE),
+        62 => {
+            let n = t.node(.Break, b.at(first, 2), NONE, NONE)
+            t.located(n, b.start, b.end)
+        },
+        63 => {
+            b.fail(mut s, "break requires a label to break to")
+            t.node(.Identity, NONE, NONE, NONE)
+        },
+        88 | 104 => t.node(.Try, if rule == 88 { one } else { b.at(first, 2) }, NONE, NONE),
+        91 => {
+            let identity = t.node(.Identity, NONE, NONE, NONE)
+            t.format(mut h, one, identity)
+        },
+        92 => t.node(.Negate, b.at(first, 2), NONE, NONE),
+        93 => b.at(first, 2),
+        94 => {
+            let folded = t.const_array(mut h, b.at(first, 2))
+            if folded != NONE { folded } else { t.node(.Collect, b.at(first, 2), NONE, NONE) }
+        },
+        95 => t.constant(jqb.json.of_range(jqb.json.ARRAY, 0, 0)),
+        96 => {
+            let folded = t.const_object(mut h, b.at(first, 2))
+            if folded != NONE { folded } else { t.node(.Object, b.at(first, 2), NONE, NONE) }
+        },
+        97 => {
+            let steps = t.node(.Steps, b.at(first, 6), b.at(first, 8), NONE)
+            t.node(.Reduce, b.at(first, 2), b.at(first, 4), steps)
+        },
+        98 | 99 => {
+            let steps = t.node(.Steps, b.at(first, 6), b.at(first, 8), if rule == 98 { b.at(first, 10) } else { NONE })
+            t.node(.Foreach, b.at(first, 2), b.at(first, 4), steps)
+        },
+        100 => t.node(.If, b.at(first, 2), b.at(first, 4), b.at(first, 5)),
+        101 => {
+            b.fail(mut s, "Possibly unterminated 'if' statement")
+            b.at(first, 2)
+        },
+        102 => t.node(.Try, b.at(first, 2), b.at(first, 4), NONE),
+        103 => {
+            b.fail(mut s, "Possibly unterminated 'try' statement")
+            b.at(first, 2)
+        },
+        105 => {
+            let n = t.node(.TakeVar, b.at(first, 4), NONE, NONE)
+            t.located(n, b.start, b.end)
+        },
+        106 => {
+            let n = t.node(.Var, one, NONE, NONE)
+            t.located(n, b.start, b.end)
+        },
+        107 => b.location(s, mut t, mut h),
+        108 => {
+            let word = t.names[one.to_u64()].clone()
+            if word == "null" { return t.constant(jqb.json.of_kind(jqb.json.NULL)) }
+            if word == "true" { return t.constant(jqb.json.of_kind(jqb.json.TRUE)) }
+            if word == "false" { return t.constant(jqb.json.of_kind(jqb.json.FALSE)) }
+            let n = t.node(.Call, one, NONE, NONE)
+            t.located(n, b.start, b.end)
+        },
+        109 => {
+            let n = t.node(.Call, one, b.at(first, 3), NONE)
+            t.located(n, b.values[first].start, b.values[first].end)
+        },
+        110 | 111 | 113 => t.node(.Identity, NONE, NONE, NONE),
+        114 | 118 | 120 | 124 | 126 => t.node(.Item, one, NONE, NONE),
+        117 | 119 => t.node(.Item, b.at(first, 3), NONE, one),
+        121 => t.node(.BindVar, one, NONE, NONE),
+        122 => t.node(.BindArray, b.at(first, 2), NONE, NONE),
+        123 => t.node(.BindObject, b.at(first, 2), NONE, NONE),
+        128 | 129 => {
+            let key = t.text(mut h, one)
+            let n = t.node(.BindKey, key, if rule == 128 { NONE } else { b.at(first, 3) }, NONE)
+            t.nodes[n.to_u64()].d = one
+            n
+        },
+        130 | 131 => {
+            let key = t.text(mut h, one)
+            t.node(.BindKey, key, b.at(first, 3), NONE)
+        },
+        132 => t.node(.BindKey, one, b.at(first, 3), NONE),
+        133 => {
+            b.check_key(mut s, t, mut h, b.values[first + 1])
+            t.node(.BindKey, b.at(first, 2), b.at(first, 5), NONE)
+        },
+        134 => {
+            b.fail(mut s, "May need parentheses around object key expression")
+            let key = t.constant(jqb.json.of_range(jqb.json.STRING, 0, 0))
+            t.node(.BindKey, key, b.at(first, 3), NONE)
+        },
+        155 => {
+            let rest = b.at(first, 3)
+            if rest == NONE { return one }
+            let front = rest
+            while t.nodes[front.to_u64()].c != NONE { front = t.nodes[front.to_u64()].c }
+            t.nodes[front.to_u64()].c = one
+            rest
+        },
+        156 | 157 => {
+            let key = t.text(mut h, one)
+            t.node(.Pair, key, b.at(first, 3), NONE)
+        },
+        158 => t.node(.Pair, one, b.at(first, 3), NONE),
+        159 => {
+            let same = t.node(.KeyValue, NONE, NONE, NONE)
+            t.node(.Pair, one, same, NONE)
+        },
+        160 | 161 => {
+            let n = t.node(.Var, one, NONE, NONE)
+            let variable = t.located(n, b.start, b.end)
+            if rule == 160 { return t.node(.Pair, variable, b.at(first, 3), NONE) }
+            let key = t.text(mut h, one)
+            t.node(.Pair, key, variable, NONE)
+        },
+        162 | 164 => {
+            let key = t.text(mut h, one)
+            let identity = t.node(.Identity, NONE, NONE, NONE)
+            let field = t.node(.Index, identity, key, 0)
+            t.node(.Pair, key, field, NONE)
+        },
+        163 => {
+            let v = h.string("__loc__")
+            let key = t.constant(v)
+            let place = b.location(s, mut t, mut h)
+            t.node(.Pair, key, place, NONE)
+        },
+        165 => {
+            b.check_key(mut s, t, mut h, b.values[first + 1])
+            t.node(.Pair, b.at(first, 2), b.at(first, 5), NONE)
+        },
+        166 => {
+            let sem = b.values[first]
+            s.report("jq: error: May need parentheses around object key expression", sem.start, sem.end)
+            let key = t.constant(jqb.json.of_range(jqb.json.STRING, 0, 0))
+            t.node(.Pair, key, b.at(first, 3), NONE)
+        },
+        _ => one,
+    }
+}
+
+/// `text | format(name)`.
+priv fn Tree.format(mut t: Tree, mut h: jqb.json.Heap, name: u32, text: u32) -> u32 {
+    let key = t.text(mut h, name)
+    let args = t.node(.Item, key, NONE, NONE)
+    let call = t.call("format", args)
+    if t.nodes[text.to_u64()].kind == .Identity { return call }
+    t.node(.Pipe, text, call, NONE)
+}
+
+/// The constant of `$$__loc__`.
+priv fn Builder.location(b: Builder, s: Source, mut t: Tree, mut h: jqb.json.Heap) -> u32 {
+    let line = std.bytes.count_byte(s.text.view_range(0, b.start), '\n') + 1
+    let file_key = h.string("file")
+    let file = h.string(std.bytes.of_str(s.name))
+    let line_key = h.string("line")
+    let r = h.set_key(jqb.json.of_range(jqb.json.OBJECT, 0, 0), file_key, file)
+    r = h.set_key(r, line_key, jqb.json.of_f64(line.to_f64()))
+    t.constant(r)
+}
+
+/// Rules 64 to 87: fields, indices, iterations and slices after a term, or on the input.
+priv fn Builder.suffix(b: Builder, rule: i64, first: u64, mut s: Source, mut t: Tree, mut h: jqb.json.Heap) -> u32 {
+    let one = b.at(first, 1)
+    if rule == 72 || rule == 73 {
+        b.fail(mut s, "try .[\"field\"] instead of .field for unusually named fields")
+        return t.node(.Identity, NONE, NONE, NONE)
+    }
+    let quiet: u32 = match rule { 64 | 65 | 66 | 67 | 74 | 76 | 78 | 80 | 82 | 83 | 84 => 1, _ => 0 }
+    if rule <= 71 {
+        // `FIELD` tokens carry a name; the string forms carry a node.
+        let on_input = rule & 1 == 1
+        let target = if on_input { t.node(.Identity, NONE, NONE, NONE) } else { one }
+        let key: u32 = match rule {
+            64 | 68 => t.text(mut h, b.at(first, 2)),
+            65 | 69 => t.text(mut h, one),
+            66 | 70 => b.at(first, 3),
+            _ => b.at(first, 2),
+        }
+        return t.node(.Index, target, key, quiet)
+    }
+    if rule <= 77 { return t.node(.Index, one, b.at(first, if rule <= 75 { 3 } else { 4 }), quiet) }
+    if rule <= 81 { return t.node(.Each, one, NONE, quiet) }
+    let nothing = t.constant(jqb.json.of_kind(jqb.json.NULL))
+    let from: u32 = if rule == 84 || rule == 87 { nothing } else { b.at(first, 3) }
+    let to: u32 = match rule { 82 | 85 => b.at(first, 5), 84 | 87 => b.at(first, 4), _ => nothing }
+    let n = t.node(.Slice, one, from, to)
+    t.nodes[n.to_u64()].d = quiet
+    n
+}

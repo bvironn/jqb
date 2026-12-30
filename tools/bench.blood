@@ -1,0 +1,260 @@
+/// Times both binaries on fixed workloads and records peak memory.
+///
+/// Usage: `bench REFERENCE CANDIDATE DATA_DIR RUNS RAW.csv [CASE_PREFIX]`. The two binaries alternate, and the one that
+/// goes first changes every round. Output goes to a file, because jq writes to the null device without a buffer. Inputs are generated once with a fixed seed.
+namespace jqb.bench
+
+@repr(C)
+priv struct Startup {
+    pub size: u32, pub pad: u32, pub reserved: u64, pub desktop: u64, pub title: u64, pub x: u32, pub y: u32, pub width: u32, pub height: u32,
+    pub columns: u32, pub rows: u32, pub fill: u32, pub flags: u32, pub show: u16, pub extra: u16, pub pad2: u32, pub extra_data: u64,
+    pub input: u64, pub output: u64, pub error: u64,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Started { pub process: u64, pub thread: u64, pub process_id: u32, pub thread_id: u32 }
+
+/// `SECURITY_ATTRIBUTES`
+@repr(C)
+@derive(Copy)
+priv struct Security { pub size: u32, pub pad: u32, pub descriptor: u64, pub inherit: i32, pub pad2: u32 }
+
+/// `PROCESS_MEMORY_COUNTERS`
+@repr(C)
+priv struct Memory {
+    pub size: u32, pub faults: u32, pub peak: u64, pub working: u64, pub a: u64, pub b: u64, pub c: u64, pub d: u64, pub e: u64, pub peak_commit: u64,
+}
+
+pub extern service Windows {
+    fn create_process(
+        name: u64, @ptr mut command: [u8], process: u64, thread: u64, inherit: i32, flags: u32, env: u64, dir: u64, startup: Startup, mut started: Started,
+    ) -> i32 = "CreateProcessA"
+    fn create_file(@ptr path: [u8], access: u32, share: u32, security: Security, how: u32, flags: u32, template: u64) -> u64 = "CreateFileA"
+    fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    fn exit_code(handle: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn memory(handle: u64, mut info: Memory, size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn counter(mut ticks: i64) -> i32 = "QueryPerformanceCounter"
+    fn frequency(mut ticks: i64) -> i32 = "QueryPerformanceFrequency"
+}
+
+priv struct Case {
+    priv name: str,
+    priv file: str,
+    priv args: Vec<str>,
+}
+
+priv fn case_of(name: str, file: str, args: Vec<str>) -> Case { Case { name: name.clone(), file: file.clone(), args: args.clone() } }
+
+priv fn cases() -> Vec<Case> {
+    [
+        case_of("startup", "", ["-n", "1"]),
+        case_of("doc: print", "doc.json", ["."]),
+        case_of("doc: print compact", "doc.json", ["-c", "."]),
+        case_of("doc: one field", "doc.json", [".items[1000].name"]),
+        case_of("ndjson: print", "nd.json", ["-c", "."]),
+        case_of("ndjson: one field", "nd.json", [".id"]),
+        case_of("ndjson: select and build", "nd.json", ["-c", "select(.score > 50) | {id, name, first: .tags[0]}"]),
+        case_of("ndjson: stream", "nd.json", ["-c", "--stream", "."]),
+        case_of("ndjson: slurp and count", "nd.json", ["-s", "length"]),
+        case_of("array: sum", "ints.json", ["add"]),
+        case_of("array: map", "ints.json", ["map(. + 1) | length"]),
+        case_of("array: print", "ints.json", ["-c", "."]),
+        case_of("strings: print", "strings.json", ["-c", "."]),
+        case_of("strings: upcase", "strings.json", ["map(ascii_upcase | length) | add"]),
+        case_of("strings: split and join", "strings.json", ["map(split(\" \") | join(\"-\") | length) | add"]),
+        case_of("floats: print", "floats.json", ["-c", "."]),
+        case_of("floats: round", "floats.json", ["map(. * 100 | floor) | add"]),
+        case_of("deep: print", "deep.json", ["-c", "."]),
+        case_of("deep: visit", "deep.json", ["[..] | length"]),
+        case_of("sort_by", "records.json", ["sort_by(.name) | length"]),
+        case_of("group_by", "records.json", ["group_by(.group) | map(length) | length"]),
+        case_of("unique", "records.json", ["map(.group) | unique | length"]),
+        case_of("regex: test", "records.json", ["map(select(.name | test(\"^[a-m]\\\\w+[0-9]{2}$$\"))) | length"]),
+        case_of("regex: gsub", "records.json", ["map(.name | gsub(\"[aeiou]\"; \"_\")) | length"]),
+        case_of("regex: capture", "records.json", ["map(.name | capture(\"(?<word>[a-z]+)(?<number>[0-9]+)\")) | length"]),
+        case_of("compute: reduce", "", ["-n", "reduce range(3000000) as $$i (0; . + $$i * 2 % 7)"]),
+        case_of("compute: range array", "", ["-n", "[range(1000000) | . * 2] | length"]),
+        case_of("compute: recursion", "", ["-n", "def fib: if . < 2 then . else (. - 1 | fib) + (. - 2 | fib) end; 25 | fib"]),
+        case_of("compute: until", "", ["-n", "[0, 1] | until(.[1] >= 500000; [.[0] + .[1], .[1] + 1]) | .[0]"]),
+        case_of("compute: object update", "", ["-n", "reduce range(200000) as $$i ({}; .[\"k\\($$i % 1000)\"] += $$i) | length"]),
+        case_of("compute: path update", "records.json", ["map(.score |= . + 1) | length"]),
+        case_of("compute: entries", "records.json", ["map(with_entries(.value |= tostring)) | length"]),
+        case_of("compute: strings", "", ["-n", "[range(20000) | \"item \\(.) of \\(. * 3)\"] | join(\",\") | length"]),
+    ]
+}
+
+priv const WORDS: Vec<str> = ["alpha", "bravo", "carbon", "delta", "ember", "falcon", "gamma", "harbor", "island", "jungle", "kernel", "lambda", "meadow", "nectar", "orbit", "pixel"]
+
+priv fn word(mut r: std.rand.Rng) -> str { WORDS[r.below(WORDS.len())].clone() }
+
+priv fn record(mut out: std.bytes.Bytes, mut r: std.rand.Rng, id: u64) {
+    out.push_str("{\"id\":$id,\"name\":\"${word(mut r)}${r.below(1000)}\",\"score\":${r.below(100)}.${r.below(10)},\"group\":\"${word(mut r)}\",\"tags\":[\"${word(mut r)}\",\"${word(mut r)}\"],\"active\":${r.below(2) == 0}}")
+}
+
+priv fn write_inputs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(std.path.join(dir, "deep.json"))? { return }
+    std.sys.Fs.make_dir_all(dir)?
+    let r = std.rand.seeded(42)
+    let out = std.bytes.Bytes.new()
+    for i in 0..200000 {
+        record(mut out, mut r, i)
+        out.push_byte('\n')
+    }
+    std.sys.Fs.write(std.path.join(dir, "nd.json"), out.view_range(0, out.len()).to_vec())?
+    for (name, count, open, close) in [("doc.json", 300000u64, "{\"version\":1,\"items\":[", "]}\n"), ("records.json", 100000u64, "[", "]\n")] {
+        out.clear()
+        out.push_str(open)
+        for i in 0..count {
+            if i > 0 { out.push_byte(',') }
+            record(mut out, mut r, i)
+        }
+        out.push_str(close)
+        std.sys.Fs.write(std.path.join(dir, name), out.view_range(0, out.len()).to_vec())?
+    }
+    out.clear()
+    for i in 0..2000000u64 { out.push_str(if i == 0 { "[${r.below(1000000)}" } else { ",${r.below(1000000)}" }) }
+    out.push_str("]\n")
+    std.sys.Fs.write(std.path.join(dir, "ints.json"), out.view_range(0, out.len()).to_vec())?
+    out.clear()
+    for i in 0..1000000u64 { out.push_str(if i == 0 { "[" } else { "," }); out.push_str("${r.below(100000)}.${r.below(1000000)}") }
+    out.push_str("]\n")
+    std.sys.Fs.write(std.path.join(dir, "floats.json"), out.view_range(0, out.len()).to_vec())?
+    out.clear()
+    for i in 0..2000u64 {
+        out.push_str(if i == 0 { "[\"" } else { ",\"" })
+        for k in 0..1500u64 {
+            if k > 0 { out.push_byte(' ') }
+            out.push_str(if r.below(40) == 0 { "\\\"é\\n" } else { WORDS[r.below(WORDS.len())] })
+        }
+        out.push_byte('"')
+    }
+    out.push_str("]\n")
+    std.sys.Fs.write(std.path.join(dir, "strings.json"), out.view_range(0, out.len()).to_vec())?
+    out.clear()
+    for _ in 0..200 {
+        for k in 0..2000u64 { out.push_str(if k % 2 == 0 { "[1," } else { "{\"a\":" }) }
+        out.push_str("null")
+        for k in 0..2000u64 { out.push_str(if k % 2 == 0 { "}" } else { "]" }) }
+        out.push_byte('\n')
+    }
+    std.sys.Fs.write(std.path.join(dir, "deep.json"), out.view_range(0, out.len()).to_vec())?
+}
+
+priv fn zero_ended(text: str) -> Vec<u8> {
+    let d = std.bytes.of_str(text)
+    d.push(0)
+    d
+}
+
+/// Appends an argument quoted the way the C runtime reads it back.
+priv fn push_argument(mut line: str, a: str) {
+    line.push(" \"")
+    let slashes: u64 = 0
+    for c in a.chars() {
+        if c == '\\' {
+            slashes += 1
+            continue
+        }
+        for _ in 0..(if c == '"' { 2 * slashes + 1 } else { slashes }) { line.push("\\") }
+        slashes = 0
+        line.push_char(c)
+    }
+    for _ in 0..2 * slashes { line.push("\\") }
+    line.push("\"")
+}
+
+/// Runs a command line to its end: nanoseconds and peak bytes, or `.None` when it fails.
+priv fn measure(line: str, null: u64, output: u64) -> Option<(u64, u64)> needs { Windows } {
+    let startup = Startup {
+        size: 104, pad: 0, reserved: 0, desktop: 0, title: 0, x: 0, y: 0, width: 0, height: 0, columns: 0, rows: 0, fill: 0, flags: 0x100, show: 0, extra: 0,
+        pad2: 0, extra_data: 0, input: null, output, error: null,
+    }
+    let started = Started { process: 0, thread: 0, process_id: 0, thread_id: 0 }
+    let command = zero_ended(line)
+    let from: i64 = 0
+    let to: i64 = 0
+    let rate: i64 = 1
+    let _ = Windows.frequency(mut rate)
+    let _ = Windows.counter(mut from)
+    if Windows.create_process(0, mut command, 0, 0, 1, 0, 0, 0, startup, mut started) == 0 { return .None }
+    let _ = Windows.wait(started.process, 4294967295)
+    let _ = Windows.counter(mut to)
+    let code: u32 = 1
+    let _ = Windows.exit_code(started.process, mut code)
+    let info = Memory { size: 72, faults: 0, peak: 0, working: 0, a: 0, b: 0, c: 0, d: 0, e: 0, peak_commit: 0 }
+    let _ = Windows.memory(started.process, mut info, 72)
+    let _ = Windows.close(started.thread)
+    let _ = Windows.close(started.process)
+    if code != 0 { return .None }
+    .Some((((to - from).to_f64() / rate.to_f64() * 1e9).to_u64(), info.peak))
+}
+
+priv fn middle(values: Vec<u64>) -> u64 {
+    let v = values.clone()
+    v.sort()
+    if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2 }
+}
+
+/// Half the distance between the quartiles, as a share of the median, in tenths of a percent.
+priv fn spread(values: Vec<u64>) -> f64 {
+    let v = values.clone()
+    v.sort()
+    (v[v.len() * 3 / 4] - v[v.len() / 4]).to_f64() / 2.0 / middle(values).to_f64() * 100.0
+}
+
+priv fn fixed(x: f64, places: u64) -> str { std.text.fmt_f64_fixed(x, places) }
+
+pub fn jqb.bench.main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } { provide { Windows } { run()? } }
+
+priv fn run() -> u8 needs { Windows, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 5 {
+        std.sys.Stdio.eprintln("usage: bench REFERENCE CANDIDATE DATA_DIR RUNS RAW.csv [CASE_PREFIX]")
+        return 2
+    }
+    write_inputs(args[2])?
+    let runs = std.num.parse_u64(args[3])?
+    let prefix: str = if args.len() > 5 { args[5].clone() } else { "" }
+    let security = Security { size: 24, pad: 0, descriptor: 0, inherit: 1, pad2: 0 }
+    let null = Windows.create_file(zero_ended("NUL"), 0xc0000000, 3, security, 3, 0, 0)
+    let raw = "case,binary,run,wall_ns,peak_bytes\n"
+    std.sys.Stdio.write_out("| Case | jq ms | ± | jqb ms | ± | Speedup | jq MB | jqb MB |\n|---|--:|--:|--:|--:|--:|--:|--:|\n")?
+    let slower: u64 = 0
+    for c in cases() {
+        if !c.name.starts_with(prefix) { continue }
+        let times: [Vec<u64>; 2] = [[], []]
+        let peaks: [Vec<u64>; 2] = [[], []]
+        // The first round only warms the file cache.
+        for round in 0..runs + 1 {
+            for turn in 0..2u64 {
+                let which = (round + turn) % 2
+                let line = "\"${args[which]}\""
+                for a in c.args { push_argument(mut line, a) }
+                if !c.file.is_empty() { push_argument(mut line, std.path.join(args[2], c.file)) }
+                // `GENERIC_WRITE`, `CREATE_ALWAYS`
+                let output = Windows.create_file(zero_ended(std.path.join(args[2], "output.tmp")), 0x40000000, 3, security, 2, 0, 0)
+                let measured = measure(line, null, output)
+                let _ = Windows.close(output)
+                let .Some(m) = measured else {
+                    std.sys.Stdio.eprintln("failed: $line")
+                    return 1
+                }
+                if round == 0 { continue }
+                times[which].push(m.0)
+                peaks[which].push(m.1)
+                raw.push("\"${c.name}\",${if which == 0 { "jq" } else { "jqb" }},$round,${m.0},${m.1}\n")
+            }
+        }
+        let a = middle(times[0]).to_f64() / 1e6
+        let b = middle(times[1]).to_f64() / 1e6
+        if b >= a { slower += 1 }
+        let mb: f64 = 1048576.0
+        std.sys.Stdio.write_out(
+            "| ${c.name} | ${fixed(a, 1)} | ${fixed(spread(times[0]), 1)}% | ${fixed(b, 1)} | ${fixed(spread(times[1]), 1)}% | ${fixed(a / b, 2)}x | ${fixed(middle(peaks[0]).to_f64() / mb, 1)} | ${fixed(middle(peaks[1]).to_f64() / mb, 1)} |\n"
+        )?
+    }
+    std.sys.write_text(args[4], raw)?
+    if slower == 0 { 0 } else { 1 }
+}

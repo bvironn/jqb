@@ -1,0 +1,538 @@
+/// Dates, after `builtin.c` and the NetBSD `strptime` that jq carries in `util.c` for Windows.
+/// Formatting is the C runtime's, so names follow the user's locale as they do in jq.
+namespace jqb.filter
+
+priv const NO_TIME: Tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0 }
+
+priv const BAD_NUMBER: str = "error converting number of seconds since epoch to datetime"
+
+/// `LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER`
+priv const LOCALE_ANSI_PAGE: u32 = 0x20001004
+
+/// Prepares the C runtime as jq's `main` does. Only programs that use it pay for this.
+pub fn Machine.start_crt(mut m: Machine) needs { Crt } {
+    if m.crt_ready { return }
+    m.crt_ready = true
+    let _ = Crt.on_invalid(Crt.ignore_invalid())
+    // jq runs with the ANSI code page of the locale, while Blood programs declare UTF-8.
+    let page: [u32; 1] = [0]
+    let _ = Crt.locale_info(0, LOCALE_ANSI_PAGE, mut page, 2)
+    let name: str = if page[0] == 0 { "" } else { ".${page[0]}" }
+    name.push("\0")
+    let _ = Crt.set_locale(0, std.bytes.of_str(name))
+}
+
+/// A C `int` from a double, as x86 converts it.
+pub fn c_int(x: f64) -> i32 { if x > -2147483649.0 && x < 2147483648.0 { x.trunc().to_i32() } else { std.i32.MIN } }
+
+priv fn seconds_of(x: f64) -> i64 { if x > -9223372036854775808.0 && x < 9223372036854775808.0 { x.trunc().to_i64() } else { std.i64.MIN } }
+
+/// The "broken down time" array of `tm`, with the fraction of `seconds`.
+priv fn Machine.time_array(mut m: Machine, tm: Tm, seconds: f64) -> jqb.json.Val {
+    m.h.array_of([
+        number(tm.year.to_f64() + 1900.0), number(tm.mon.to_f64()), number(tm.mday.to_f64()), number(tm.hour.to_f64()),
+        number(tm.min.to_f64()), number(tm.sec.to_f64() + (seconds - seconds.floor())), number(tm.wday.to_f64()), number(tm.yday.to_f64()),
+    ])
+}
+
+/// Reads a broken down time; `.None` when an element is not a number.
+priv fn Machine.read_time(m: Machine, v: jqb.json.Val) -> Option<Tm> {
+    let fields: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..std.num.min(v.size(), 8) {
+        let n = m.h.cells[v.bits + i]
+        if n.kind() != jqb.json.NUMBER { return .None }
+        let x = m.h.f64_of(n)
+        if x != x { return .None }
+        if i == 0 { x -= 1900.0 }
+        fields[i] = if x < -2147483648.0 { std.i32.MIN } else if x > 2147483647.0 { std.i32.MAX } else { x.trunc().to_i32() }
+    }
+    .Some(Tm {
+        year: fields[0], mon: fields[1], mday: fields[2], hour: fields[3], min: fields[4], sec: fields[5], wday: fields[6], yday: fields[7], isdst: 0,
+    })
+}
+
+pub fn Machine.make_time(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val needs { Crt } {
+    if v.kind() != jqb.json.ARRAY { return m.h.fail_with("mktime requires array inputs") }
+    let .Some(tm) = m.read_time(v) else { return m.h.fail_with("mktime requires parsed datetime inputs") }
+    m.start_crt()
+    let t = Crt.utc_seconds(mut tm)
+    if t == -1 { return m.h.fail_with("invalid gmtime representation") }
+    if t == -2 { return m.h.fail_with("mktime not supported on this platform") }
+    number(t.to_f64())
+}
+
+/// `gmtime`, or `localtime` when `local`.
+pub fn Machine.break_time(mut m: Machine, v: jqb.json.Val, local: bool) -> jqb.json.Val needs { Crt } {
+    if v.kind() != jqb.json.NUMBER {
+        return m.h.fail_with(if local { "localtime requires numeric inputs" } else { "gmtime requires numeric inputs" })
+    }
+    m.start_crt()
+    let x = m.h.f64_of(v)
+    let tm = NO_TIME
+    let seconds = seconds_of(x)
+    let failed = if local { Crt.local(mut tm, mut seconds) } else { Crt.utc(mut tm, mut seconds) }
+    if failed != 0 { return m.h.fail_with(BAD_NUMBER) }
+    m.time_array(tm, x)
+}
+
+/// `strftime`, or `strflocaltime` when `local`.
+pub fn Machine.format_time(mut m: Machine, v: jqb.json.Val, format: jqb.json.Val, local: bool) -> jqb.json.Val needs { Crt } {
+    let name = if local { "strflocaltime/1" } else { "strftime/1" }
+    let time = v
+    if v.kind() == jqb.json.NUMBER {
+        time = m.break_time(v, local)
+        if time.kind() == jqb.json.INVALID { return time }
+    } else if v.kind() != jqb.json.ARRAY {
+        return m.h.fail_with("$name requires parsed datetime inputs")
+    }
+    if format.kind() != jqb.json.STRING { return m.h.fail_with("$name requires a string format") }
+    let .Some(tm) = m.read_time(time) else { return m.h.fail_with("$name requires parsed datetime inputs") }
+    m.start_crt()
+    if local {
+        tm.isdst = -1
+        let _ = Crt.local_seconds(mut tm)
+    }
+    let wanted = m.h.bytes(format).to_vec()
+    wanted.truncate(std.bytes.find_byte(wanted, 0, wanted.len(), 0))
+    if wanted.is_empty() { return m.h.string("") }
+    let out = Vec.filled<u8>(wanted.len() + 100, 0)
+    wanted.push(0)
+    let n = Crt.format_time(mut out, wanted, tm)
+    if n == 0 { return m.h.fail_with("$name: unknown system failure") }
+    // The runtime answers in the locale's code page; jq repairs what is not UTF-8.
+    m.h.string(std.bytes.of_str(std.text.from_utf8_lossy(out.view_range(0, n))))
+}
+
+pub fn Machine.now(mut m: Machine) -> jqb.json.Val needs { Crt } {
+    let _ = m
+    let t = TimeSpec { seconds: 0, nanoseconds: 0, pad: 0 }
+    let _ = Crt.now(mut t, 1)
+    number(t.seconds.to_f64() + (t.nanoseconds / 1000).to_f64() / 1000000.0)
+}
+
+pub fn Machine.parse_time(mut m: Machine, v: jqb.json.Val, format: jqb.json.Val) -> jqb.json.Val needs { Crt } {
+    if v.kind() != jqb.json.STRING || format.kind() != jqb.json.STRING { return m.h.fail_with("strptime/1 requires string inputs and arguments") }
+    m.start_crt()
+    let text = m.h.bytes(v).to_vec()
+    text.truncate(std.bytes.find_byte(text, 0, text.len(), 0))
+    let wanted = m.h.bytes(format).to_vec()
+    wanted.truncate(std.bytes.find_byte(wanted, 0, wanted.len(), 0))
+    let r = TimeReader { d: text.clone(), tm: NO_TIME }
+    r.tm.yday = 367
+    let end = r.read(0, wanted)
+    let at = end.unwrap_or(0)
+    if end.is_none() || (at < text.len() && !space(text[at])) {
+        return m.h.fail_with("date \"${std.text.from_utf8_lossy(text)}\" does not match format \"${std.text.from_utf8_lossy(wanted)}\"")
+    }
+    r.tm.wday = weekday(r.tm)
+    let out = m.time_array(r.tm, 0.0)
+    if at == text.len() { return out }
+    let rest = m.h.string(text.view_range(at, text.len()))
+    m.h.append(out, rest)
+}
+
+/// The day of the week by Gauss's rule, as jq computes it.
+priv fn weekday(tm: Tm) -> i32 {
+    let century = (1900 + tm.year) / 100
+    let year = (1900 + tm.year) % 100
+    if tm.mon < 2 { year -= 1 }
+    let mon = tm.mon - 1
+    if mon < 1 { mon += 12 }
+    let day = (tm.mday + (2.6 * mon.to_f64() - 0.2).floor().to_i32() + year + (year.to_f64() / 4.0).floor().to_i32()
+        + (century.to_f64() / 4.0).floor().to_i32() - 2 * century) % 7
+    if day < 0 { day + 7 } else { day }
+}
+
+priv const DAYS: [str; 14] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+]
+priv const MONTHS: [str; 24] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+/// The first day of each month and the length of the year: a common year, then a leap one. jq can
+/// run off the end of the first row into the second, and one place before the first is a zero.
+priv const MONTH_STARTS: [i32; 27] = [
+    0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365, 0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366,
+]
+
+priv fn month_start(year: i32, month: i32) -> i32 { MONTH_STARTS[leap(year) * 13 + (month + 1).to_u64()] }
+
+/// Whether year `y`, counted from 1900, is a leap year: 1 or 0.
+priv fn leap(y: i32) -> u64 {
+    let full = y + 1900
+    if full % 4 == 0 && (full % 100 != 0 || full % 400 == 0) { 1 } else { 0 }
+}
+
+priv fn space(c: u8) -> bool needs { Crt } { Crt.is_space(c.to_i32()) != 0 }
+
+priv fn delimits(c: u8) -> bool needs { Crt } { c == 0 || space(c) }
+
+priv struct TimeReader {
+    priv d: Vec<u8>,
+    priv tm: Tm,
+}
+
+priv fn TimeReader.byte(r: TimeReader, at: u64) -> u8 { if at < r.d.len() { r.d[at] } else { 0 } }
+
+/// Reads a number between `low` and `high`: its value and the position after it.
+priv fn TimeReader.number(r: TimeReader, from: u64, low: i32, high: i32) -> Option<(i32, u64)> {
+    if !digit(r.byte(from)) { return .None }
+    let at = from
+    let v: i32 = 0
+    let room = high
+    loop {
+        v = v * 10 + (r.byte(at) - '0').to_i32()
+        room = room / 10
+        at += 1
+        if v > high || room == 0 || !digit(r.byte(at)) { break }
+    }
+    if v < low || v > high { .None } else { .Some((v, at)) }
+}
+
+/// Finds which of `names` the text continues with, ignoring case.
+priv fn TimeReader.name(r: TimeReader, from: u64, names: [str]) -> Option<(u64, u64)> {
+    for i in 0..names.len() {
+        let name = std.bytes.of_str(names[i])
+        let same = from + name.len() <= r.d.len()
+        let k: u64 = 0
+        while same && k < name.len() {
+            if ascii_lower(r.d[from + k]) != ascii_lower(name[k]) { same = false }
+            k += 1
+        }
+        if same { return .Some((i, from + name.len())) }
+    }
+    .None
+}
+
+priv fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Reads the text at `start` by `format` into `tm`; answers where it stopped.
+priv fn TimeReader.read(mut r: TimeReader, start: u64, format: [u8]) -> Option<u64> needs { Crt } {
+    let at = start
+    let f: u64 = 0
+    let have_year = false
+    let have_month = false
+    let have_yday = false
+    let have_mday = false
+    let have_wday = false
+    let have_hour = false
+    let split_year = false
+    let day_offset: i32 = -1
+    let week_offset: i32 = 0
+    while f < format.len() {
+        let c = format[f]
+        f += 1
+        if space(c) {
+            while space(r.byte(at)) { at += 1 }
+            continue
+        }
+        // The `E` and `O` modifiers are allowed only before some conversions.
+        let e_mark = false
+        let o_mark = false
+        let literal = c != '%'
+        if !literal {
+            loop {
+                c = if f < format.len() { format[f] } else { 0 }
+                f += 1
+                if c != 'E' && c != 'O' { break }
+                if e_mark || o_mark { return .None }
+                if c == 'E' { e_mark = true } else { o_mark = true }
+            }
+            if c == '%' { literal = true }
+        }
+        if literal {
+            if r.byte(at) != c || e_mark || o_mark { return .None }
+            at += 1
+            continue
+        }
+        let allow_e = false
+        let allow_o = false
+        match c {
+            'c' | 'F' | 'R' | 'r' | 'X' | 'T' => {
+                let inner: str = match c {
+                    'c' => "%a %b %e %H:%M:%S %Y", 'F' => "%Y-%m-%d", 'R' => "%H:%M", 'r' => "%I:%M:%S %p", _ => "%H:%M:%S",
+                }
+                if c == 'c' || c == 'F' {
+                    have_month = true
+                    have_mday = true
+                    have_year = true
+                }
+                if c == 'c' {
+                    have_wday = true
+                    allow_e = true
+                }
+                at = r.read(at, std.bytes.of_str(inner))?
+            },
+            'x' | 'D' => {
+                have_month = true
+                have_mday = true
+                have_year = true
+                let year = if split_year { r.tm.year } else { 0 }
+                at = r.read(at, b"%y/%m/%d")?
+                r.tm.year += year
+                if split_year && r.tm.year % 100 <= 68 { r.tm.year -= 100 }
+                split_year = true
+            },
+            'A' | 'a' => {
+                let (i, end) = r.name(at, DAYS)?
+                r.tm.wday = (i % 7).to_i32()
+                at = end
+                have_wday = true
+            },
+            'B' | 'b' | 'h' => {
+                let (i, end) = r.name(at, MONTHS)?
+                r.tm.mon = (i % 12).to_i32()
+                at = end
+                have_month = true
+            },
+            'C' => {
+                let (v, end) = r.number(at, 0, 99)?
+                at = end
+                r.tm.year = v * 100 - 1900 + (if split_year { r.tm.year % 100 } else { 0 })
+                split_year = true
+                have_year = true
+                allow_e = true
+            },
+            'd' | 'e' => {
+                let (v, end) = r.number(at, 1, 31)?
+                r.tm.mday = v
+                at = end
+                have_mday = true
+                allow_o = true
+            },
+            'k' | 'H' => {
+                let (v, end) = r.number(at, 0, 23)?
+                r.tm.hour = v
+                at = end
+                have_hour = true
+                allow_o = c == 'H'
+            },
+            'l' | 'I' => {
+                let (v, end) = r.number(at, 1, 12)?
+                r.tm.hour = v
+                at = end
+                if r.tm.hour == 12 { r.tm.hour = 0 }
+                have_hour = true
+                allow_o = c == 'I'
+            },
+            'j' => {
+                let (v, end) = r.number(at, 1, 366)?
+                r.tm.yday = v - 1
+                at = end
+                have_yday = true
+            },
+            'M' => {
+                let (v, end) = r.number(at, 0, 59)?
+                r.tm.min = v
+                at = end
+                allow_o = true
+            },
+            'm' => {
+                let (v, end) = r.number(at, 1, 12)?
+                r.tm.mon = v - 1
+                at = end
+                have_month = true
+                allow_o = true
+            },
+            'p' => {
+                let (i, end) = r.name(at, ["AM", "PM"])?
+                at = end
+                if have_hour && r.tm.hour > 11 { return .None }
+                r.tm.hour += i.to_i32() * 12
+            },
+            'S' => {
+                let (v, end) = r.number(at, 0, 61)?
+                r.tm.sec = v
+                at = end
+                allow_o = true
+            },
+            's' => {
+                if !digit(r.byte(at)) { return .None }
+                let t: i64 = 0
+                while digit(r.byte(at)) {
+                    t = t * 10 + (r.byte(at) - '0').to_i64()
+                    at += 1
+                    if t > 2147483647 { return .None }
+                }
+                if Crt.local(mut r.tm, mut t) != 0 { return .None }
+                have_yday = true
+                have_wday = true
+                have_month = true
+                have_mday = true
+                have_year = true
+                allow_e = true
+                allow_o = true
+            },
+            'U' | 'W' => {
+                let (v, end) = r.number(at, 0, 53)?
+                week_offset = v
+                at = end
+                day_offset = if c == 'U' { 0 } else { 1 }
+                allow_o = true
+            },
+            'w' => {
+                let (v, end) = r.number(at, 0, 6)?
+                r.tm.wday = v
+                at = end
+                have_wday = true
+                allow_o = true
+            },
+            'u' => {
+                let (v, end) = r.number(at, 1, 7)?
+                r.tm.wday = v % 7
+                at = end
+                have_wday = true
+                allow_o = true
+            },
+            'g' => {
+                let (_, end) = r.number(at, 0, 99)?
+                at = end
+                allow_e = true
+                allow_o = true
+            },
+            'G' => {
+                // jq skips one character whatever it is, but never past the end here.
+                if at < r.d.len() { at += 1 }
+                while digit(r.byte(at)) { at += 1 }
+                allow_e = true
+                allow_o = true
+            },
+            'V' => {
+                let (_, end) = r.number(at, 0, 53)?
+                at = end
+                allow_e = true
+                allow_o = true
+            },
+            'Y' => {
+                let (v, end) = r.number(at, 0, 9999)?
+                r.tm.year = v - 1900
+                at = end
+                have_year = true
+                allow_e = true
+            },
+            'y' => {
+                let (v, end) = r.number(at, 0, 99)?
+                if split_year {
+                    v += r.tm.year / 100 * 100
+                } else {
+                    split_year = true
+                    if v <= 68 { v += 100 }
+                }
+                r.tm.year = v
+                at = end
+                have_year = true
+                allow_e = true
+                allow_o = true
+            },
+            'Z' | 'z' => {
+                if c == 'z' { while space(r.byte(at)) { at += 1 } }
+                match r.zone(at, c == 'z') {
+                    .Some(end) => { at = end },
+                    .None => { if c == 'z' { return .None } },
+                }
+                allow_e = true
+                allow_o = true
+            },
+            'n' | 't' => { while space(r.byte(at)) { at += 1 } },
+            _ => { return .None },
+        }
+        if (e_mark && !allow_e) || (o_mark && !allow_o) { return .None }
+    }
+    if !have_yday && have_year {
+        if have_month && have_mday {
+            r.tm.yday = month_start(r.tm.year, r.tm.mon) + r.tm.mday - 1
+            have_yday = true
+        } else if day_offset != -1 {
+            // The first Sunday or Monday of the week given.
+            if !have_wday {
+                r.tm.wday = day_offset
+                have_wday = true
+            }
+            r.tm.yday = (7 - first_weekday(r.tm.year + 1900) + day_offset) % 7 + (week_offset - 1) * 7 + r.tm.wday - day_offset
+            have_yday = true
+        }
+    }
+    if have_yday && have_year {
+        if !have_month {
+            let room = MONTH_STARTS.len() - leap(r.tm.year) * 13 - 1
+            let i: u64 = 0
+            while i < room && r.tm.yday >= month_start(r.tm.year, i.to_i32()) { i += 1 }
+            r.tm.mon = i.to_i32() - 1
+        }
+        if !have_mday { r.tm.mday = r.tm.yday - month_start(r.tm.year, r.tm.mon) + 1 }
+    }
+    .Some(at)
+}
+
+priv fn first_weekday(year: i32) -> i32 {
+    (2 * (3 - year / 100 % 4) + year % 100 + year % 100 / 4 + (if leap(year - 1900) == 1 { 6 } else { 0 }) + 1) % 7
+}
+
+/// Where a time zone at `from` ends, or `.None` when there is none. Its offset is read but,
+/// as on Windows, never used.
+priv fn TimeReader.zone(r: TimeReader, from: u64, mandatory: bool) -> Option<u64> needs { Crt } {
+    let c = r.byte(from)
+    if c != '+' && c != '-' {
+        let at = from + 1
+        let known = c == 'Z'
+        if c == 'G' && r.byte(at) == 'M' {
+            at += 1
+            known = true
+        } else if c == 'U' {
+            known = true
+        }
+        if known && c != 'Z' {
+            if r.byte(at) != 'T' {
+                known = false
+            } else {
+                at += 1
+                if !delimits(r.byte(at)) {
+                    known = r.byte(at) == 'C'
+                    at += 1
+                }
+            }
+        }
+        if known && delimits(r.byte(at)) { return .Some(at) }
+        return r.named_zone(from, mandatory)
+    }
+    let at = from + 1
+    let v: i32 = 0
+    let n: u64 = 0
+    while n < 4 {
+        if digit(r.byte(at)) {
+            v = v * 10 + (r.byte(at) - '0').to_i32()
+            n += 1
+        } else if n != 2 || r.byte(at) != ':' {
+            break
+        }
+        at += 1
+    }
+    if digit(r.byte(at)) { return .None }
+    if n == 2 { return if v < 24 { .Some(at) } else { .None } }
+    if n == 4 && v % 100 < 60 && v / 100 < 24 { return .Some(at) }
+    .None
+}
+
+priv fn TimeReader.named_zone(r: TimeReader, from: u64, _mandatory: bool) -> Option<u64> needs { Crt } {
+    let c = r.byte(from)
+    if c >= 'A' && c <= 'Y' && c != 'K' && delimits(r.byte(from + 1)) { return .Some(from + 1) }
+    let three = !delimits(c) && !delimits(r.byte(from + 1)) && !delimits(r.byte(from + 2)) && delimits(r.byte(from + 3))
+    if three {
+        if r.name(from, ["EST", "CST", "MST", "PST", "EDT", "CDT", "MDT", "PDT"]) is .Some(found) { return .Some(found.1) }
+        for which in 0i32..2 {
+            let name = Vec.filled<u8>(256, 0)
+            let size: u64 = 0
+            if Crt.zone_name(mut size, mut name, which) == 0 {
+                name.truncate(std.bytes.find_byte(name, 0, name.len(), 0))
+                let same = from + name.len() <= r.d.len()
+                for k in 0..name.len() { if same && ascii_lower(r.d[from + k]) != ascii_lower(name[k]) { same = false } }
+                if same { return .Some(from + name.len()) }
+            }
+        }
+    }
+    if Crt.is_alphanumeric(c.to_i32()) == 0 { return .None }
+    let at = from
+    while !delimits(r.byte(at)) && at - from < 511 { at += 1 }
+    .Some(at)
+}

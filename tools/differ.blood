@@ -1,0 +1,121 @@
+/// Differential runner: runs the reference jq and a candidate with identical arguments and input,
+/// then compares stdout bytes, stderr bytes and the exit status. Nothing is normalized.
+///
+/// Usage: `differ REFERENCE CANDIDATE WORK_DIR SUITE.test...`
+///
+/// Suites use jq's upstream format: a program line, an input line, then expected lines up to a
+/// blank line. `%%FAIL` groups hold only a program. The reference's output is the expectation, so
+/// the expected lines in the file are skipped.
+namespace jqb.differ
+
+priv const WIDTH: u64 = 8
+priv const SHOWN: u64 = 400
+
+priv struct Case {
+    priv name: str,
+    priv program: str,
+    priv input: str,
+}
+
+priv fn parse_suite(path: str, text: str) -> Vec<Case> {
+    let out: Vec<Case> = []
+    let lines = text.lines()
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        let line = lines[i].clone()
+        if line.is_empty() || line.starts_with("#") {
+            i += 1
+            continue
+        }
+        let fails = line.starts_with("%%FAIL")
+        if fails { i += 1 }
+        if i >= n { break }
+        let at = i + 1
+        let program = lines[i].clone()
+        let input: str = if !fails && i + 1 < n { lines[i + 1].clone() } else { "null" }
+        out.push(Case { name: "$path:$at", program, input })
+        while i < n && !lines[i].is_empty() { i += 1 }
+    }
+    out
+}
+
+priv fn command_for(binary: str, program: str, input_path: str) -> std.sys.Command {
+    let c = std.sys.command(binary)
+    c.args.push("-c")
+    c.args.push("--")
+    c.args.push(program.clone())
+    c.args.push(input_path.clone())
+    c.timeout_ns = 20_000_000_000
+    c
+}
+
+priv fn status_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn first_difference(a: std.sys.BytesOutput, b: std.sys.BytesOutput) -> Option<str> {
+    if a.spawn.is_some() || b.spawn.is_some() { return .Some("could not start") }
+    if a.timed_out || b.timed_out { return .Some("timed out") }
+    if a.status != b.status {
+        return .Some("status: ${status_text(a.status)} vs ${status_text(b.status)}")
+    }
+    if a.stdout != b.stdout {
+        return .Some("stdout: ${std.text.from_utf8_lossy(a.stdout)} vs ${std.text.from_utf8_lossy(b.stdout)}")
+    }
+    if a.stderr != b.stderr {
+        return .Some("stderr: ${std.text.from_utf8_lossy(a.stderr)} vs ${std.text.from_utf8_lossy(b.stderr)}")
+    }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.eprintln("usage: differ REFERENCE CANDIDATE WORK_DIR SUITE.test...")
+        return 2
+    }
+    std.sys.Fs.make_dir_all(args[2])?
+    let cases: Vec<Case> = []
+    for i in 3..args.len() {
+        let text = std.sys.Fs.read_text(args[i])?
+        for c in move parse_suite(args[i], text) { cases.push(c) }
+    }
+    let commands: Vec<std.sys.Command> = []
+    for i in 0..cases.len() {
+        let path = std.path.join(args[2], "input-$i.json")
+        let body = cases[i].input.clone()
+        body.push("\n")
+        std.sys.write_text(path, body)?
+        commands.push(command_for(args[0], cases[i].program, path))
+        commands.push(command_for(args[1], cases[i].program, path))
+    }
+    let results = std.sys.run_capture_batch(commands, WIDTH)?
+    let failed: u64 = 0
+    for i in 0..cases.len() {
+        if first_difference(results[2 * i], results[2 * i + 1]) is .Some(why) {
+            failed += 1
+            if failed <= SHOWN {
+                std.sys.Stdio.write_out("MISMATCH ${cases[i].name}\n  program: ${cases[i].program}\n  $why\n")?
+            }
+        }
+    }
+    let total = cases.len()
+    let passed = total - failed
+    std.sys.Stdio.write_out("$passed of $total cases match, $failed mismatch\n")?
+    if failed == 0 { 0 } else { 1 }
+}
+
+test "suite parsing keeps programs and inputs, and skips expectations" {
+    let cases = parse_suite("s", "# note\n\n.a\n{\"a\":1}\n1\n\n%%FAIL\n{(0):1}\njq: error\n\n.\nnull\nnull\n")
+    assert cases.len() == 3
+    assert cases[0].program == ".a"
+    assert cases[0].input == "{\"a\":1}"
+    assert cases[1].program == "{(0):1}"
+    assert cases[1].input == "null"
+    assert cases[2].name == "s:11"
+}

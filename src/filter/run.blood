@@ -1,0 +1,845 @@
+/// The backtracking machine, after `jq_next` in jq's `execute.c`.
+///
+/// Data and frames live in two arrays used as linked stacks. A fork records both heights, and
+/// nothing below them is reused until that fork is taken, so backtracking restores by dropping.
+namespace jqb.filter
+
+@derive(Copy)
+priv struct Fork {
+    priv pc: u32,
+    priv top: u32,
+    priv frame: u32,
+    priv data_end: u32,
+    priv frame_end: u32,
+    priv data_floor: u32,
+    priv frame_floor: u32,
+    priv path_size: u32,
+    priv nest: u32,
+    priv at_path: jqb.json.Val,
+}
+
+/// A stack entry and the one below it.
+@derive(Copy)
+priv struct Cell {
+    priv v: jqb.json.Val,
+    priv link: u64,
+}
+
+pub struct Machine {
+    pub h: jqb.json.Heap,
+    pub input: Input,
+    /// How `debug` prints: the program's output style, always on one line.
+    pub debug_style: jqb.json.Style,
+    pub stderr: std.bytes.Bytes,
+    pub env: jqb.json.Val,
+    pub halted: bool,
+    pub exit_code: jqb.json.Val,
+    pub exit_message: jqb.json.Val,
+    /// The error that ended the last run, or null.
+    pub error: jqb.json.Val,
+    /// Regular expressions compiled so far.
+    pub regexes: Vec<Compiled>,
+    /// Whether the C runtime has its locale and error handler.
+    pub crt_ready: bool,
+    pub paths: Paths,
+    /// Where the program's own values end in the heap. Between runs its bases go back there.
+    pub sealed_text: u64,
+    pub sealed_cells: u64,
+    /// The heap size at which to look for garbage.
+    pub collect_at: u64,
+    /// The strings of [[NAMES]].
+    pub names: Vec<jqb.json.Val>,
+    priv code: Vec<Ins>,
+    priv functions: Vec<Function>,
+    priv constants: Vec<jqb.json.Val>,
+    priv data: Vec<Cell>,
+    priv top: u32,
+    priv data_end: u32,
+    priv data_floor: u32,
+    priv frames: Vec<jqb.json.Val>,
+    priv frame: u32,
+    priv frame_end: u32,
+    priv frame_floor: u32,
+    /// The forks in use are the first `fork_count`.
+    priv forks: Vec<Fork>,
+    priv fork_count: u64,
+    /// The path being recorded, or null outside `path()`.
+    pub path: jqb.json.Val,
+    priv at_path: jqb.json.Val,
+    priv nest: u32,
+    priv labels: u64,
+    /// Set by [[Machine.start]]: the first fork enters the program instead of resuming it.
+    priv fresh: bool,
+}
+
+/// The least the heap grows between collections: enough to pay for one, and little enough for the
+/// processor's cache.
+priv const LEAST_GARBAGE: u64 = 16777216
+
+/// The number of `setpath`.
+priv const NATIVE_SETPATH: u32 = 18
+
+priv const NULL_VALUE: jqb.json.Val = jqb.json.Val { meta: 1, bits: 0 }
+
+pub fn Machine.new(move h: jqb.json.Heap, move c: Compiler, names: Vec<str>, mode: InputMode, binary: bool, move paths: Paths) -> Machine {
+    let env = c.env.sealed()
+    let names_used = c.names_used.clone()
+    let Compiler { tree, code, functions, .. } = move c
+    let Tree { constants, .. } = move tree
+    for i in 0..constants.len() { constants[i] = constants[i].sealed() }
+    h.seal()
+    let sealed_text = h.text_base
+    let sealed_cells = h.cells_base
+    let input = Input.new(h, names, mode, binary)
+    Machine {
+        h, input, debug_style: jqb.json.compact_style(), stderr: std.bytes.Bytes.new(), env, halted: false, exit_code: NULL_VALUE, exit_message: NULL_VALUE,
+        error: NULL_VALUE, regexes: [], crt_ready: false, paths, sealed_text, sealed_cells, collect_at: LEAST_GARBAGE, names: names_used, code, functions, constants,
+        data: Vec.filled<Cell>(256, Cell { v: NULL_VALUE, link: 0 }), top: 0, data_end: 1, data_floor: 1,
+        frames: [NULL_VALUE], frame: 0, frame_end: 1, frame_floor: 1, forks: [], fork_count: 0,
+        path: NULL_VALUE, at_path: NULL_VALUE, nest: 0, labels: 0, fresh: true,
+    }
+}
+
+@inline(always)
+priv fn Machine.push(mut m: Machine, v: jqb.json.Val) {
+    let at = m.data_end.to_u64()
+    if at >= m.data.len() { m.grow_stack() }
+    m.data[at] = Cell { v, link: m.top.to_u64() }
+    m.top = m.data_end
+    m.data_end += 1
+}
+
+@cold
+priv fn Machine.grow_stack(mut m: Machine) {
+    let more = Vec.filled<Cell>(m.data.len(), Cell { v: NULL_VALUE, link: 0 })
+    for c in more { m.data.push(c) }
+}
+
+@inline(always)
+priv fn Machine.pop(mut m: Machine) -> jqb.json.Val {
+    let at = m.top
+    let Cell { v, link } = m.data[at.to_u64()]
+    m.top = link.to_u32()
+    // Below the floor a fork still needs the value.
+    if at < m.data_floor { return v.shared() }
+    if at + 1 == m.data_end { m.data_end = at }
+    v
+}
+
+@inline(always)
+priv fn Machine.peek(m: Machine) -> jqb.json.Val { m.data[m.top.to_u64()].v }
+
+/// A new string where jq makes one, while a path is being recorded and that shows.
+@inline
+priv fn Machine.distinct(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    if m.path.kind() != jqb.json.ARRAY || v.kind() != jqb.json.STRING { return v }
+    let copy = m.h.bytes(v).to_vec()
+    m.h.string(copy)
+}
+
+/// Pushes what an operator on `a` answered; false when it failed.
+@inline(always)
+priv fn Machine.push_result(mut m: Machine, a: jqb.json.Val, r: jqb.json.Val) -> bool {
+    if r.kind() == jqb.json.INVALID {
+        m.error = r
+        return false
+    }
+    m.push(if a.kind() == jqb.json.STRING { m.distinct(r) } else { r })
+    true
+}
+
+/// The top of the stack, about to be copied.
+@inline(always)
+priv fn Machine.share_top(mut m: Machine) -> jqb.json.Val {
+    let at = m.top.to_u64()
+    let v = m.data[at].v.shared()
+    m.data[at].v = v
+    v
+}
+
+/// Records a fork to resume at `pc` with the current stack, then continues from `top`.
+@inline
+priv fn Machine.save(mut m: Machine, pc: u64, top: u32) {
+    let fork = Fork {
+        pc: pc.to_u32(), top: m.top, frame: m.frame, data_end: m.data_end, frame_end: m.frame_end,
+        data_floor: m.data_floor, frame_floor: m.frame_floor,
+        path_size: if m.path.kind() == jqb.json.ARRAY { m.path.size().to_u32() } else { 0 },
+        nest: m.nest, at_path: m.at_path,
+    }
+    if m.fork_count < m.forks.len() { m.forks[m.fork_count] = fork } else { m.forks.push(fork) }
+    m.fork_count += 1
+    m.data_floor = m.data_end
+    m.frame_floor = m.frame_end
+    m.top = top
+}
+
+/// Returns to the latest fork and answers its address, or [[NONE]] when there is none.
+@inline
+priv fn Machine.restore(mut m: Machine) -> u64 {
+    let n = m.fork_count
+    if n == 0 { return NONE.to_u64() }
+    let f = m.forks[n - 1]
+    m.fork_count = n - 1
+    m.top = f.top
+    m.frame = f.frame
+    m.data_end = f.data_end
+    m.frame_end = f.frame_end
+    m.data_floor = f.data_floor
+    m.frame_floor = f.frame_floor
+    if m.path.kind() == jqb.json.ARRAY && m.path.size() != f.path_size.to_u64() {
+        m.path = jqb.json.slice_array(m.path, 0, f.path_size.to_u64())
+    }
+    m.nest = f.nest
+    m.at_path = f.at_path
+    f.pc.to_u64()
+}
+
+/// Pushes a frame: its function and environment, the caller's frame and return address, the
+/// closures copied from the `Arg` instructions at `args`, then the local slots.
+priv fn Machine.enter(mut m: Machine, function: u32, env: u32, args: u64, count: u64, back: u32, caller: u32) {
+    let at = m.frame_end.to_u64()
+    let f = m.functions[function.to_u64()]
+    let size = f.slots.to_u64()
+    if m.frames.len() < at + size {
+        m.frames.reserve(at + size - m.frames.len())
+        while m.frames.len() < at + size { m.frames.push(NULL_VALUE) }
+    }
+    m.frames[at] = jqb.json.Val { meta: function.to_u64(), bits: env.to_u64() }
+    m.frames[at + 1] = jqb.json.Val { meta: caller.to_u64(), bits: back.to_u64() }
+    for i in 0..count {
+        let a = m.code[args + i]
+        m.frames[at + FRAME.to_u64() + i] = m.closure(a)
+    }
+    for i in FRAME.to_u64() + count..size { m.frames[at + i] = NULL_VALUE }
+    m.frame = at.to_u32()
+    m.frame_end = (at + size).to_u32()
+}
+
+priv fn Machine.leave(mut m: Machine) {
+    let at = m.frame
+    let size = m.functions[m.frames[at.to_u64()].meta].slots
+    if at + size == m.frame_end && at >= m.frame_floor { m.frame_end = at }
+}
+
+/// The frame `level` environments out.
+@inline
+priv fn Machine.outward(m: Machine, level: u32) -> u64 {
+    let at = m.frame.to_u64()
+    if level == ROOT { return 0 }
+    for _ in 0..level { at = m.frames[at].bits }
+    at
+}
+
+@inline
+priv fn Machine.slot(m: Machine, i: Ins) -> u64 { m.outward(i.b) + i.a.to_u64() }
+
+/// The closure an instruction names: `meta` is its function and `bits` its environment.
+@inline
+priv fn Machine.closure(m: Machine, i: Ins) -> jqb.json.Val {
+    let at = m.outward(i.b)
+    if i.c & 1 == 1 { jqb.json.Val { meta: i.a.to_u64(), bits: at } } else { m.frames[at + i.a.to_u64()] }
+}
+
+@inline
+pub fn Machine.tracking(m: Machine) -> bool { m.path.kind() == jqb.json.ARRAY && m.nest == 0 }
+
+priv fn Machine.intact(m: Machine, v: jqb.json.Val) -> bool {
+    !m.tracking() || (v.bits == m.at_path.bits && v.shared().meta == m.at_path.shared().meta)
+}
+
+@inline
+priv fn Machine.step_path(mut m: Machine, key: jqb.json.Val, v: jqb.json.Val) {
+    if m.tracking() {
+        m.path = m.h.append(m.path, key)
+        m.at_path = v
+    }
+}
+
+/// `getpath`, which extends the recorded path when it starts from the recorded value.
+pub fn Machine.track_path(mut m: Machine, v: jqb.json.Val, path: jqb.json.Val) -> jqb.json.Val {
+    let r = m.h.get_path(v, path)
+    if m.tracking() && r.kind() != jqb.json.INVALID && m.intact(v) {
+        m.path = m.h.concat_arrays(m.path, path)
+        m.at_path = r
+    }
+    r
+}
+
+/// The frame cells that hold values, not headers or closures.
+priv fn Machine.value_slots(m: Machine) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 1
+    while at < m.frame_end.to_u64() {
+        let f = m.functions[m.frames[at].meta]
+        for i in FRAME + f.closures..f.slots { out.push(at + i.to_u64()) }
+        at += f.slots.to_u64()
+    }
+    out
+}
+
+/// Frees what nothing reaches. Only between instructions, when every value in use is on a stack.
+pub fn Machine.collect(mut m: Machine) {
+    let c = jqb.json.Collector.new(m.h)
+    for i in 0..m.data_end.to_u64() { c.keep(mut m.h, m.data[i].v) }
+    let slots = m.value_slots()
+    for i in slots { c.keep(mut m.h, m.frames[i]) }
+    for i in 0..m.fork_count { c.keep(mut m.h, m.forks[i].at_path) }
+    for v in [m.path, m.at_path, m.error, m.exit_code, m.exit_message] { c.keep(mut m.h, v) }
+    m.input.keep(mut c, mut m.h)
+    c.slide(mut m.h)
+    for i in 0..m.data_end.to_u64() { m.data[i].v = c.moved(m.data[i].v) }
+    for i in slots { m.frames[i] = c.moved(m.frames[i]) }
+    for i in 0..m.fork_count { m.forks[i].at_path = c.moved(m.forks[i].at_path) }
+    m.path = c.moved(m.path)
+    m.at_path = c.moved(m.at_path)
+    m.error = c.moved(m.error)
+    m.exit_code = c.moved(m.exit_code)
+    m.exit_message = c.moved(m.exit_message)
+    m.input.follow(c)
+    m.collect_later()
+}
+
+/// Plans the next collection for when the heap doubles.
+priv fn Machine.collect_later(mut m: Machine) { m.collect_at = m.h.size() + std.num.max(LEAST_GARBAGE, m.h.size()) }
+
+/// Starts the program on `input`.
+pub fn Machine.start(mut m: Machine, input: jqb.json.Val) {
+    m.fork_count = 0
+    m.top = 0
+    m.data_end = 1
+    m.data_floor = 1
+    m.frame = 0
+    m.frame_end = 1
+    m.frame_floor = 1
+    m.path = NULL_VALUE
+    m.at_path = NULL_VALUE
+    m.nest = 0
+    m.error = NULL_VALUE
+    m.fresh = true
+    m.enter(0, 0, 0, 0, NONE, 0)
+    m.push(input)
+    m.save(m.functions[0].entry.to_u64(), m.top)
+    if m.input.holds_values() { return }
+    // Nothing changes what was just parsed, so collections during this run can pass over it.
+    m.h.text.push_byte(0)
+    m.h.text_base = m.h.text.len()
+    m.h.cells_base = m.h.cells.len()
+    m.collect_later()
+}
+
+priv fn Machine.invalid_path(mut m: Machine, what: str, v: jqb.json.Val) -> jqb.json.Val {
+    let shown = m.h.brief(v)
+    m.h.fail_with("Invalid path expression $what$shown")
+}
+
+/// Runs to the next output. `.None` means the program is done; see `error` and `halted`.
+pub fn Machine.next(mut m: Machine) -> Option<jqb.json.Val> needs { Crt, std.sys.Fs } {
+    let pc = m.restore()
+    if pc == NONE.to_u64() { return .None }
+    let resuming = !m.fresh
+    m.fresh = false
+    loop {
+        if m.halted { return .None }
+        let back = false
+        let i = m.code[pc]
+        if resuming {
+            resuming = false
+            let raising = m.error.kind() == jqb.json.INVALID
+            match i.code {
+                .Each => {
+                    if raising { back = true } else { back = !m.each_again() }
+                    pc += 1
+                },
+                .Fork => {
+                    if raising { back = true } else { pc = i.a.to_u64() }
+                },
+                .Range => {
+                    if raising { back = true } else { back = !m.range_again(i) }
+                    pc += 1
+                },
+                .TryBegin => {
+                    if raising {
+                        let message = m.h.cells[m.error.bits]
+                        if message.kind() == jqb.json.INVALID && message.meta & jqb.json.HAS_MESSAGE != 0 {
+                            m.error = message
+                            back = true
+                        } else {
+                            m.pop()
+                            m.push(message)
+                            m.error = NULL_VALUE
+                            pc = i.a.to_u64()
+                        }
+                    } else {
+                        back = true
+                    }
+                },
+                .TryEnd => {
+                    // Wrapped, so the matching TryBegin passes it on.
+                    if raising { m.error = m.h.raise(m.error) }
+                    back = true
+                },
+                .DestructureAlt => {
+                    if raising {
+                        m.error = NULL_VALUE
+                        pc = i.a.to_u64()
+                    } else {
+                        back = true
+                    }
+                },
+                .StoreUndo => {
+                    let at = m.slot(i)
+                    m.frames[at] = NULL_VALUE
+                    back = true
+                },
+                .PathBegin | .PathEnd => {
+                    m.path = m.pop()
+                    back = true
+                },
+                _ => { back = true },
+            }
+        } else {
+            match i.code {
+                .Const => {
+                    m.pop()
+                    m.push(m.constants[i.a.to_u64()])
+                    pc += 1
+                },
+                .IndexConst => {
+                    let v = m.pop()
+                    back = !m.index(v, m.constants[i.a.to_u64()], i.b == 1)
+                    pc += 1
+                },
+                .Dup => {
+                    m.push(m.share_top())
+                    pc += 1
+                },
+                .Load => {
+                    let at = m.slot(i)
+                    let v = m.frames[at].shared()
+                    m.frames[at] = v
+                    m.pop()
+                    m.push(v)
+                    pc += 1
+                },
+                .Take => {
+                    let at = m.slot(i)
+                    m.pop()
+                    m.push(m.frames[at])
+                    m.frames[at] = NULL_VALUE
+                    pc += 1
+                },
+                .Store => {
+                    let at = m.slot(i)
+                    m.frames[at] = m.pop()
+                    pc += 1
+                },
+                .StoreUndo => {
+                    m.save(pc, m.top)
+                    let at = m.slot(i)
+                    m.frames[at] = m.pop()
+                    pc += 1
+                },
+                .Under => {
+                    let v = m.pop()
+                    m.push(m.constants[i.a.to_u64()])
+                    m.push(v)
+                    pc += 1
+                },
+                .SubBegin => {
+                    m.push(m.share_top())
+                    m.nest += 1
+                    pc += 1
+                },
+                .SubEnd => {
+                    m.nest -= 1
+                    let a = m.pop()
+                    let b = m.pop()
+                    m.push(a)
+                    m.push(b)
+                    pc += 1
+                },
+                .Pop => {
+                    m.pop()
+                    pc += 1
+                },
+                .Dup2 => {
+                    let keep = m.pop()
+                    let v = m.pop().shared()
+                    m.push(v)
+                    m.push(keep)
+                    m.push(v)
+                    pc += 1
+                },
+                .ApplyConst => {
+                    let a = m.pop()
+                    let r = m.h.binary(operator(i.a), a, m.constants[i.b.to_u64()])
+                    back = !m.push_result(a, r)
+                    pc += 1
+                },
+                .Apply => {
+                    let a = m.pop()
+                    let b = m.pop()
+                    let r = m.h.binary(operator(i.a), a, b)
+                    back = !m.push_result(a, r)
+                    pc += 1
+                },
+                .ApplyUnder => {
+                    let b = m.pop()
+                    let a = m.pop()
+                    let r = m.h.binary(operator(i.a), a, b)
+                    back = !m.push_result(a, r)
+                    pc += 1
+                },
+                .NestIn => {
+                    m.nest += 1
+                    pc += 1
+                },
+                .NestOut => {
+                    m.nest -= 1
+                    pc += 1
+                },
+                .UnderLoad => {
+                    let at = m.slot(i)
+                    let v = m.frames[at].shared()
+                    m.frames[at] = v
+                    let input = m.pop()
+                    m.push(v)
+                    m.push(input)
+                    pc += 1
+                },
+                .PopFalse => {
+                    let k = m.pop().kind()
+                    pc = if k == jqb.json.FALSE || k == jqb.json.NULL { i.a.to_u64() } else { pc + 1 }
+                },
+                .Jump => { pc = i.a.to_u64() },
+                .JumpFalse => {
+                    let k = m.peek().kind()
+                    pc = if k == jqb.json.FALSE || k == jqb.json.NULL { i.a.to_u64() } else { pc + 1 }
+                },
+                .Fork | .TryBegin | .DestructureAlt | .TryEnd => {
+                    m.save(pc, m.top)
+                    pc += 1
+                },
+                .Backtrack => { back = true },
+                .Append => {
+                    let at = m.slot(i)
+                    let v = m.pop()
+                    m.frames[at] = m.h.append(m.frames[at], v)
+                    pc += 1
+                },
+                .Insert => {
+                    let input = m.pop()
+                    let v = m.pop()
+                    let key = m.pop()
+                    let object = m.pop()
+                    if key.kind() == jqb.json.STRING {
+                        m.push(m.h.set_key(object, key, v))
+                        m.push(input)
+                    } else {
+                        let shown = m.h.brief(key)
+                        m.error = m.h.fail_with("Cannot use ${jqb.json.kind_name(key)} ($shown) as object key")
+                        back = true
+                    }
+                    pc += 1
+                },
+                .Index => {
+                    let v = m.pop()
+                    let key = m.pop()
+                    back = !m.index(v, key, i.a == 1)
+                    pc += 1
+                },
+                .Each => {
+                    let v = m.pop()
+                    if !m.intact(v) {
+                        m.error = m.invalid_path("near attempt to iterate through ", v)
+                        back = true
+                    } else if v.kind() != jqb.json.ARRAY && v.kind() != jqb.json.OBJECT {
+                        if i.a == 0 {
+                            let shown = m.h.brief(v)
+                            m.error = m.h.fail_with("Cannot iterate over ${jqb.json.kind_name(v)} ($shown)")
+                        }
+                        back = true
+                    } else {
+                        m.push(v)
+                        m.push(jqb.json.Val { meta: 0, bits: 0 })
+                        back = !m.each_next(pc)
+                    }
+                    pc += 1
+                },
+                .Range => {
+                    back = !m.range_next(i, pc)
+                    pc += 1
+                },
+                .Native => {
+                    let v = m.pop()
+                    let args: [jqb.json.Val; 3] = [jqb.json.of_kind(0), jqb.json.of_kind(0), jqb.json.of_kind(0)]
+                    for k in 0..i.b.to_u64() { args[k] = m.pop() }
+                    let r = m.native(i.a, v, args[0], args[1], args[2])
+                    if r.kind() == jqb.json.INVALID {
+                        m.error = r
+                        back = true
+                    } else {
+                        // Only a set path answers a value that nothing else holds.
+                        m.push(if i.a == NATIVE_SETPATH { r } else { r.shared() })
+                    }
+                    pc += 1
+                },
+                .Call | .TailCall => {
+                    if m.h.size() > m.collect_at { m.collect() }
+                    let f = m.closure(i)
+                    let count = (i.c >> 1).to_u64()
+                    let ret = (pc + 1 + count).to_u32()
+                    let caller = m.frame
+                    if i.code == .TailCall {
+                        // The closures must be read before the frame they come from goes away.
+                        let kept: Vec<jqb.json.Val> = []
+                        for k in 0..count { kept.push(m.closure(m.code[pc + 1 + k])) }
+                        let old = m.frames[m.frame.to_u64() + 1]
+                        m.leave()
+                        m.enter(f.meta.to_u32(), f.bits.to_u32(), 0, 0, old.bits.to_u32(), old.meta.to_u32())
+                        for k in 0..count { m.frames[m.frame.to_u64() + FRAME.to_u64() + k] = kept[k] }
+                    } else {
+                        m.enter(f.meta.to_u32(), f.bits.to_u32(), pc + 1, count, ret, caller)
+                    }
+                    pc = m.functions[f.meta].entry.to_u64()
+                },
+                .Return => {
+                    let head = m.frames[m.frame.to_u64() + 1]
+                    if head.bits == NONE.to_u64() {
+                        let v = m.pop()
+                        m.save(pc, m.top)
+                        return .Some(v)
+                    }
+                    m.leave()
+                    m.frame = head.meta.to_u32()
+                    pc = head.bits
+                },
+                .PathBegin => {
+                    let v = m.pop().shared()
+                    m.push(m.path)
+                    m.save(pc, m.top)
+                    m.push(jqb.json.Val { meta: 0, bits: m.nest.to_u64() })
+                    m.push(m.at_path)
+                    m.push(v)
+                    m.path = jqb.json.of_range(jqb.json.ARRAY, 0, 0)
+                    m.at_path = v
+                    m.nest = 0
+                    pc += 1
+                },
+                .PathEnd => {
+                    let v = m.pop().shared()
+                    if !m.intact(v) {
+                        m.error = m.invalid_path("with result ", v)
+                        back = true
+                    } else {
+                        let at_path = m.pop()
+                        let nest = m.pop().bits.to_u32()
+                        let path = m.path
+                        m.path = m.pop()
+                        let top = m.top
+                        m.push(path)
+                        m.save(pc, top)
+                        m.push(path)
+                        m.nest = nest
+                        m.at_path = at_path
+                    }
+                    pc += 1
+                },
+                .GenLabel => {
+                    let at = m.slot(i)
+                    m.labels += 1
+                    let key = m.h.string("__jq")
+                    let id = jqb.json.of_f64((m.labels - 1).to_f64())
+                    m.frames[at] = m.h.set_key(jqb.json.of_range(jqb.json.OBJECT, 0, 0), key, id)
+                    pc += 1
+                },
+                .CheckLabel => {
+                    let v = m.pop()
+                    if m.h.equal(v, m.frames[m.slot(i)], 0) != 1 { m.error = m.h.raise(v) }
+                    back = true
+                },
+                .ErrorConst => {
+                    m.error = m.h.raise(m.constants[i.a.to_u64()])
+                    back = true
+                },
+                .Borrow => {
+                    m.push(m.peek().shared())
+                    pc += 1
+                },
+                .Untracked => { pc = if m.tracking() { i.a.to_u64() } else { pc + 1 } },
+                .Mark => {
+                    let at = m.slot(i)
+                    m.frames[at] = jqb.json.Val { meta: 0, bits: m.fork_count }
+                    pc += 1
+                },
+                .Commit => {
+                    m.commit(m.frames[m.slot(i)].bits)
+                    pc += 1
+                },
+                .UpdateGet => {
+                    let at = m.frame.to_u64()
+                    let r = m.h.get_path(m.frames[at + i.a.to_u64()], m.frames[at + i.b.to_u64()])
+                    if r.kind() == jqb.json.INVALID {
+                        m.error = r
+                        back = true
+                    } else {
+                        m.push(r.shared())
+                    }
+                    pc += 1
+                },
+                .UpdateSet | .UpdateDelete => {
+                    let at = m.frame.to_u64()
+                    let r = if i.code == .UpdateSet {
+                        let v = m.pop()
+                        m.update(at + i.a.to_u64(), at + i.b.to_u64(), v)
+                    } else {
+                        m.drop_paths(m.frames[at + i.a.to_u64()], [m.frames[at + i.b.to_u64()]])
+                    }
+                    if r.kind() == jqb.json.INVALID {
+                        m.error = r
+                        back = true
+                    } else {
+                        m.push(r)
+                    }
+                    pc += 1
+                },
+                .UpdateSkip => {
+                    let at = m.frame.to_u64()
+                    m.frames[at + i.a.to_u64()] = m.h.append(m.frames[at + i.a.to_u64()], m.frames[at + i.b.to_u64()])
+                    back = true
+                },
+                .UpdateFinish => {
+                    let paths = m.frames[m.slot(i)]
+                    if paths.size() > 0 {
+                        let r = m.h.delete_paths(m.pop(), paths)
+                        if r.kind() == jqb.json.INVALID {
+                            m.error = r
+                            back = true
+                        } else {
+                            m.push(r.shared())
+                        }
+                    }
+                    pc += 1
+                },
+                .UpdateItem => {
+                    let at = m.slot(i)
+                    m.frames[at] = m.frames[at].shared()
+                    m.push(m.frames[at])
+                    pc += 1
+                },
+                .Arg => { back = true },
+            }
+        }
+        if back {
+            pc = m.restore()
+            if pc == NONE.to_u64() { return .None }
+            resuming = true
+            if m.h.size() > m.collect_at { m.collect() }
+        }
+    }
+}
+
+/// Pushes `v[key]`; answers false after a failure.
+@inline
+priv fn Machine.index(mut m: Machine, v: jqb.json.Val, key: jqb.json.Val, quiet: bool) -> bool {
+    if !m.intact(v) {
+        let shown = m.h.brief(key)
+        m.error = m.invalid_path("near attempt to access element $shown of ", v)
+        return false
+    }
+    let r = m.h.get(v, key)
+    if r.kind() == jqb.json.INVALID {
+        if !quiet { m.error = r }
+        return false
+    }
+    r = r.shared()
+    // A slice is a new string even when it is the whole one.
+    if v.kind() == jqb.json.STRING { r = m.distinct(r) }
+    m.step_path(key, r)
+    m.push(r)
+    true
+}
+
+/// Takes back the fork just resumed, which nothing has changed, and answers from below its data.
+@inline(always)
+priv fn Machine.resume_again(mut m: Machine) {
+    m.fork_count += 1
+    m.data_floor = m.data_end
+    m.frame_floor = m.frame_end
+}
+
+/// Pushes the first member of the container under the position on the stack, and forks for the rest.
+priv fn Machine.each_next(mut m: Machine, pc: u64) -> bool {
+    let at = m.pop().bits
+    let v = m.pop()
+    if at >= v.size() { return false }
+    if at + 1 < v.size() {
+        let top = m.top
+        m.push(v)
+        m.push(jqb.json.Val { meta: 0, bits: at + 1 })
+        m.save(pc, top)
+    }
+    m.push_member(v, at)
+    true
+}
+
+/// [[Machine.each_next]] after its fork: the container and the position are still on the stack.
+@inline(always)
+priv fn Machine.each_again(mut m: Machine) -> bool {
+    let top = m.top.to_u64()
+    let at = m.data[top].v.bits
+    let below = m.data[top].link
+    let v = m.data[below].v
+    if at + 1 < v.size() {
+        m.data[top].v.bits = at + 1
+        m.resume_again()
+    }
+    m.top = m.data[below].link.to_u32()
+    m.push_member(v, at)
+    true
+}
+
+@inline(always)
+priv fn Machine.push_member(mut m: Machine, v: jqb.json.Val, at: u64) {
+    let object = v.kind() == jqb.json.OBJECT
+    let item = (if object { m.h.cells[v.bits + 2 * at + 1] } else { m.h.cells[v.bits + at] }).shared()
+    if m.tracking() {
+        let key = if object { m.h.cells[v.bits + 2 * at] } else { jqb.json.of_f64(at.to_f64()) }
+        m.step_path(key, item)
+    }
+    m.push(item)
+}
+
+priv fn Machine.range_next(mut m: Machine, i: Ins, pc: u64) -> bool {
+    let limit = m.pop()
+    let at = m.slot(i)
+    let current = m.frames[at]
+    if current.kind() != jqb.json.NUMBER || limit.kind() != jqb.json.NUMBER {
+        m.error = m.h.fail_with("Range bounds must be numeric")
+        return false
+    }
+    let x = m.h.f64_of(current)
+    let end = m.h.f64_of(limit)
+    if x >= end { return false }
+    m.frames[at] = jqb.json.of_f64(x + 1.0)
+    let top = m.top
+    m.push(jqb.json.of_f64(end))
+    m.save(pc, top)
+    m.push(current)
+    true
+}
+
+/// [[Machine.range_next]] after its fork: both bounds are doubles, and the limit is on the stack.
+@inline(always)
+priv fn Machine.range_again(mut m: Machine, i: Ins) -> bool {
+    let at = m.slot(i)
+    let current = m.frames[at]
+    let x = std.f64.from_bits(current.bits)
+    let top = m.top.to_u64()
+    if x >= std.f64.from_bits(m.data[top].v.bits) { return false }
+    m.frames[at] = jqb.json.of_f64(x + 1.0)
+    m.resume_again()
+    m.top = m.data[top].link.to_u32()
+    m.push(current)
+    true
+}

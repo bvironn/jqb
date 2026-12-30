@@ -1,0 +1,11 @@
+Package {
+    name: "jqb"
+    version: "0.0.1"
+    entry: "jqb.main"
+    windows: Windows { icon: "assets/brand/jqb.ico", product: "jqb", description: "jq 1.8.2 rewritten in Blood", copyright: "Copyright (c) 2026 Bairon M. MIT License" }
+    ffi: Ffi {
+        // Without this the executable needs VCRUNTIME140.dll, which Windows does not include.
+        windows: Link { libs: ["libvcruntime"] }
+        symbols: ["setlocale", "_open", "_filelengthi64", "_read", "_close", "_setmode", "GetStdHandle", "GetConsoleMode", "SetConsoleMode", "_fullpath", "GetLocaleInfoEx", "_set_thread_local_invalid_parameter_handler", "strftime", "_mkgmtime64", "_mktime64", "_gmtime64_s", "_localtime64_s", "isspace", "isalnum", "_timespec64_get", "_get_tzname", "acos", "acosh", "asin", "asinh", "atan", "atanh", "cbrt", "cos", "cosh", "erf", "erfc", "exp", "exp2", "expm1", "log", "log10", "log1p", "log2", "logb", "sin", "sinh", "tan", "tanh", "tgamma", "_j0", "_j1", "_y0", "_y1", "atan2", "fdim", "fmod", "hypot", "nextafter", "pow", "remainder", "_jn", "_yn", "ldexp", "frexp", "modf", "jqb_ignore_invalid", "CreateProcessA", "CreateFileA", "WaitForSingleObject", "GetExitCodeProcess", "K32GetProcessMemoryInfo", "CloseHandle", "QueryPerformanceCounter", "QueryPerformanceFrequency"]
+    }
+}

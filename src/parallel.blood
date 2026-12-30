@@ -1,0 +1,196 @@
+/// Runs the program on the lines of one large file in several threads, with the output in order.
+///
+/// `JQB_THREADS=1` turns it off. This works only when no run can see another: see
+/// [[filter.Compiler.is_independent]]. Pieces end at line ends. A piece that does not hold whole values makes the rest of the file run in one thread, so a
+/// value that spans lines, or an error, gives what it always does.
+namespace jqb
+
+/// Smaller files are not worth the threads.
+priv const LEAST_FILE: i64 = 4194304
+priv const PIECE: u64 = 1048576
+priv const MOST_THREADS: u64 = 16
+/// `_O_BINARY`
+priv const OPEN_BINARY: i32 = 0x8000
+
+/// What one thread made of its piece.
+priv struct Part {
+    priv sink: Sink,
+    priv status: i64,
+    priv last: Option<bool>,
+    /// Where the first value starts that could not be read, or the size of the piece.
+    priv at: u64,
+}
+
+/// A file being read a batch of pieces at a time.
+priv struct Batches {
+    priv file: i32,
+    priv text: std.bytes.Bytes,
+    /// A carriage return whose line feed may follow.
+    priv held: bool,
+    priv ended: bool,
+}
+
+/// Reads until the batch holds `want` bytes or the file ends.
+priv fn Batches.fill(mut b: Batches, want: u64) needs { filter.Crt } {
+    let size: u64 = 262144
+    let buffer = Vec.filled<u8>(size, 0)
+    while !b.ended && b.text.len() < want {
+        let got = filter.Crt.read(b.file, mut buffer, size.to_u32())
+        if got <= 0 {
+            if b.held { b.text.push_byte('\r') }
+            b.held = false
+            b.ended = true
+            return
+        }
+        let d = buffer.view_range(0, got.to_u64())
+        if b.held && d[0] != '\n' { b.text.push_byte('\r') }
+        b.held = false
+        if std.bytes.find_byte(d, 0, d.len(), 0x1a) < d.len() {
+            b.ended = true
+        } else if d[d.len() - 1] == '\r' {
+            b.held = true
+            d = d[0..d.len() - 1]
+        }
+        filter.append_text_mode(mut b.text, d)
+    }
+}
+
+/// The input from `at` in the batch on, for one thread.
+priv fn Batches.rest(b: Batches, mut h: json.Heap, c: Cli, at: u64, lines: u64) -> filter.Input {
+    let text = b.text.view_range(at, b.text.len())
+    filter.Input.rest(mut h, text, c.files[0], c.mode, if b.ended { -1 } else { b.file }, b.held, lines, column_of(b.text, at))
+}
+
+/// The ends of about `count` pieces of `d`, each after a line end but perhaps the last.
+priv fn cut(d: [u8], count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    for i in 1..count {
+        let near = std.num.max(from, d.len() * i / count)
+        let stop = std.bytes.find_byte(d, near, d.len(), '\n')
+        if stop >= d.len() { break }
+        out.push(stop + 1)
+        from = stop + 1
+    }
+    if from < d.len() { out.push(d.len()) }
+    out
+}
+
+/// Whether the first line of `d` is worth splitting at: it is there, and holds whole values.
+priv fn has_lines(c: Cli, d: [u8]) -> bool {
+    let stop = std.bytes.find_byte(d, 0, d.len(), '\n')
+    if stop >= d.len() { return false }
+    if c.mode.raw { return true }
+    let h = json.Heap.new()
+    h.text.push_bytes(d[0..stop + 1])
+    let p = json.Parser.new(h, std.bytes.common_prefix_len(d, b"\xef\xbb\xbf"), stop + 1)
+    loop { match p.next(mut h) { .Value { .. } => {}, .End => { return true }, .Bad => { return false } } }
+}
+
+/// Runs the program on every value of `text`, which `lines` lines come before.
+priv fn run_piece(model: filter.Machine, c: Cli, text: [u8], lines: u64) -> Part needs { filter.Crt, std.sys.Fs, std.sys.Stdio } {
+    let m = model.clone()
+    let start = m.h.text.len()
+    m.h.text.push_bytes(text)
+    m.input = filter.Input.piece(m.h, start, c.files[0], c.mode, lines, 0)
+    let part = Part { sink: Sink.new(true), status: NO_OUTPUT, last: .None, at: text.len() }
+    loop {
+        match m.read() {
+            .Value { value } => {
+                let done = try { Option.Some<i64>(process(mut m, value, c, mut part.sink)?) } catch { std.sys.IoError { .. } => Option.None<i64> }
+                part.status = done.unwrap_or(SYSTEM)
+                if part.status <= 0 && part.status != NO_OUTPUT { part.last = .Some(part.status != FALSY) }
+            },
+            .End => { return part },
+            .Bad => {
+                part.at = m.input.value_start()
+                return part
+            },
+        }
+    }
+}
+
+/// How far the parallel run got, for the loop in one thread to go on from.
+@derive(Copy)
+pub struct Progress {
+    priv status: i64,
+    priv last: Option<bool>,
+    /// Whether there is nothing left to do.
+    priv done: bool,
+}
+
+/// Runs as much of the only input file as possible in several threads. Leaves the rest in `m.input`.
+priv fn run_parallel(mut m: filter.Machine, c: Cli, threads: u64) -> Progress needs { filter.Crt, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let progress = Progress { status: NO_OUTPUT, last: .None, done: false }
+    let width = std.num.min(std.tasks.Tasks.width(), std.num.min(threads, MOST_THREADS))
+    if width < 2 { return progress }
+    let path = c.files[0].clone()
+    path.push("\0")
+    let file = filter.Crt.open(std.bytes.of_str(path), OPEN_BINARY)
+    if file < 0 { return progress }
+    if filter.Crt.file_size(file) < LEAST_FILE {
+        let _ = filter.Crt.close(file)
+        return progress
+    }
+    let b = Batches { file, text: std.bytes.Bytes.with_capacity(width * PIECE + PIECE), held: false, ended: false }
+    let lines: u64 = 0
+    b.fill(PIECE)
+    if !has_lines(c, b.text.view_of()) {
+        m.input = b.rest(mut m.h, c, 0, 0)
+        return progress
+    }
+    loop {
+        b.fill(width * PIECE)
+        let end = b.text.len()
+        if !b.ended {
+            while end > 0 && b.text.byte(end - 1) != '\n' { end -= 1 }
+        }
+        let ends = cut(b.text.view_range(0, end), width)
+        let before: Vec<u64> = []
+        let from: u64 = 0
+        for stop in ends {
+            before.push(lines)
+            lines += std.bytes.count_byte(b.text.view_range(from, stop), '\n')
+            from = stop
+        }
+        let parts = std.tasks.for_n_bounded(ends.len(), width) { (i: u64) -> Part =>
+            let start = if i == 0 { 0 } else { ends[i - 1] }
+            run_piece(m, c, b.text.view_range(start, ends[i]), before[i])
+        }
+        // Without a line end in the whole batch it is one large value.
+        let rest: u64 = 0
+        let whole = ends.len() > 0
+        for i in 0..parts.len() {
+            let start = if i == 0 { 0 } else { ends[i - 1] }
+            if parts[i].sink.out.len() > 0 { std.sys.Stdio.write_out(parts[i].sink.out)? }
+            if parts[i].sink.err.len() > 0 { std.sys.Stdio.write_err_bytes(parts[i].sink.err)? }
+            if parts[i].status != NO_OUTPUT { progress.status = parts[i].status }
+            if parts[i].last.is_some() { progress.last = parts[i].last }
+            rest = start + parts[i].at
+            if rest < ends[i] {
+                whole = false
+                lines = before[i] + std.bytes.count_byte(b.text.view_range(start, rest), '\n')
+                break
+            }
+        }
+        if !whole {
+            m.input = b.rest(mut m.h, c, rest, lines)
+            return progress
+        }
+        if b.ended {
+            let _ = filter.Crt.close(file)
+            progress.done = true
+            return progress
+        }
+        let left = b.text.view_range(end, b.text.len()).to_vec()
+        b.text.clear()
+        b.text.push_bytes(left)
+    }
+}
+
+/// How many bytes `at` is after the last line end.
+priv fn column_of(d: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    while n < at && d[at - n - 1] != '\n' { n += 1 }
+    n
+}

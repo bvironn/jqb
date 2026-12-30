@@ -1,0 +1,69 @@
+/// Runs whole command lines through both binaries, in a directory of fixed input files.
+///
+/// Usage: `cli REFERENCE CANDIDATE WORK_DIR CASES.jsonl`, with absolute paths to the binaries. Each
+/// line of the case file is a JSON array of arguments.
+namespace jqb.differ
+
+priv fn write_inputs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "dir"))?
+    let long = "[\"${"é".repeat(5000)}\"] 1\n{\"a\": [1,\n2]}\n"
+    let many = ""
+    for i in 0..40 { many.push("{\"n\":$i}${if i % 3 == 0 { " " } else { "\n" }}") }
+    let files = [
+        ("a.json", "1 2\n"), ("b.json", "[3] 4\n"), ("one.json", "1"), ("two.json", "2 [3]"), ("empty.json", ""),
+        ("bad.json", "1 {\n"), ("falsy.json", "1\nnull\n"), ("crlf.json", "[1]\r\n\r\n{}\r\n"),
+        ("errors.json", "1\n[2,}\n3 4 x 5\n6\n\"a\\x\" 7\n[8\n9]\n"),
+        ("deep.json", "{\"b\":[1,{\"c\":null,\"a\":[]},[[2]]],\"a\":{},\"\":{\"x\":true,\"d\":\"é\\n\"}} [] 5 \"s\""),
+        ("strings.json", "\"a\\nb\" \"é\\u0001\" 1 \"\" [\"x\"]\n"), ("text.txt", "first\r\nsecond \"q\"\n\nlast"),
+        ("p.jq", ". + 1 # add\n"), ("comment.jq", "# one \\\n still a comment\n1 # two \\\\\n+ 2\n"), ("nul.jq", "1\x00"),
+        ("seq.json", "\x1e[1]\n\x1e2\n\x1e{\"a\":3}\n"),
+        ("seqbad.json", "junk\x1e[1\x1e2\x1e3 \x1e{\"a\":}\n\x1e\"ok\"\n\x1etrue\x1e[4]\n\x1e5"),
+    ]
+    for (name, text) in files { std.sys.write_text(std.path.join(dir, name), text)? }
+    for sub in ["mods", "mods/inner", "mods/pack", "mods/lib/jq", "mods/deep/deep"] { std.sys.Fs.make_dir_all(std.path.join(dir, sub))? }
+    let modules = [
+        ("a.jq", "module {version:1.7};\ndef a: \"a\";\ndef a: \"last\";\ndef b($$x; f): [$$x, f, a];\n"),
+        ("main_body.jq", "def f: 1; f"), ("bad.jq", "def f: (; def g: nope;\n"), ("undefined.jq", "def f: nope + $$x;\ndef g: f;\ndef h: 1;\n"),
+        ("d.json", "1 2 {\"a\":3}\n"), ("bad_data.json", "1 {\n"), ("cycle.jq", "import \"cycle\" as c;\ndef f: 1;\n"), ("empty.jq", ""),
+        ("uses.jq", "module {name:\"uses\", n:[1]};\nimport \"a\" as a {search:\"./\", extra:true};\nimport \"d\" as $$d;\ninclude \"pack\" {search:[\"./\"]};\ndef x: a::a, $$d, $$d::d, pack, $$__loc__;\ndef part: \"own\";\ndef y: part;\ndef named: $$n;\n"),
+        ("inner/part.jq", "include \"./sibling\" {search:\"./\"};\ndef part: \"part \" + sibling;\n"), ("inner/sibling.jq", "def sibling: \"sibling\";\n"),
+        ("pack/pack.jq", "def pack: \"pack\";\n"), ("lib/jq/main.jq", "def lib: \"lib main\";\n"), ("deep/deep/deep.jq", "def deep: 1;\n"),
+        ("fact.jq", "def fact: if . < 2 then 1 else . * (. - 1 | fact) end;\ndef twice(f): f | f;\ndef map(f): \"mine\";\n"),
+        ("prog.jq", "import \"a\" as a {search:\"./\"};\na::a, get_prog_origin\n"),
+    ]
+    for (name, text) in modules { std.sys.write_text(std.path.join(std.path.join(dir, "mods"), name), text)? }
+    std.sys.write_text(std.path.join(dir, "long.json"), long)?
+    std.sys.write_text(std.path.join(dir, "many.json"), many)?
+    std.sys.Fs.write(std.path.join(dir, "bytes.txt"), [0x61, 0xff, 0x0a, 0xc3, 0x0a, 0xe2, 0x82, 0x62, 0x0a])?
+}
+
+pub fn jqb.differ.cli.main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let args = std.os.args()
+    if args.len() != 4 {
+        std.sys.Stdio.eprintln("usage: cli REFERENCE CANDIDATE WORK_DIR CASES.jsonl")
+        return 2
+    }
+    write_inputs(args[2])?
+    let cases = std.sys.Fs.read_text(args[3])?.lines()
+    let commands: Vec<std.sys.Command> = []
+    for line in cases {
+        for b in 0..2 {
+            let c = std.sys.command(args[b])
+            c.args = std.json.decode<Vec<str>>(line)?
+            c.cwd = args[2].clone()
+            c.timeout_ns = 120_000_000_000
+            commands.push(c)
+        }
+    }
+    let results = std.sys.run_capture_batch(commands, WIDTH)?
+    let failed: u64 = 0
+    for i in 0..cases.len() {
+        if first_difference(results[2 * i], results[2 * i + 1]) is .Some(why) {
+            failed += 1
+            std.sys.Stdio.write_out("MISMATCH ${i + 1} ${cases[i]}\n  $why\n")?
+        }
+    }
+    let total = cases.len()
+    std.sys.Stdio.write_out("${total - failed} of $total command lines match, $failed mismatch\n")?
+    if failed == 0 { 0 } else { 1 }
+}

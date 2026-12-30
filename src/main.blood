@@ -1,0 +1,299 @@
+namespace jqb
+
+/// `STD_OUTPUT_HANDLE`
+priv const STDOUT: u32 = 4294967285
+
+priv const FLUSH_AT: u64 = 262144
+
+/// The statuses of jq's `main.c`. Negative ones count only with `--exit-status`.
+priv const NO_OUTPUT: i64 = -4
+priv const FALSY: i64 = -1
+priv const SYSTEM: i64 = 2
+priv const COMPILE: i64 = 3
+priv const UNKNOWN: i64 = 5
+
+/// Raw text as Windows text mode writes it, with CRLF for each LF, or unchanged when `binary`.
+priv fn push_text_mode(mut out: std.bytes.Bytes, d: [u8], binary: bool) {
+    let at: u64 = 0
+    while at < d.len() {
+        let stop = if binary { d.len() } else { std.bytes.find_byte(d, at, d.len(), '\n') }
+        out.push_bytes(d[at..stop])
+        if stop < d.len() { out.push_str("\r\n") }
+        at = stop + 1
+    }
+}
+
+priv fn write_error(d: [u8], binary: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    push_text_mode(mut out, d, binary)
+    if out.len() > 0 { std.sys.Stdio.write_err_bytes(out)? }
+}
+
+/// Where a run writes: to the process's streams through a buffer, or only to memory when `held`.
+pub struct Sink {
+    priv out: std.bytes.Bytes,
+    priv err: std.bytes.Bytes,
+    priv held: bool,
+}
+
+pub fn Sink.new(held: bool) -> Sink { Sink { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), held } }
+
+/// Runs the program on `input`, adding its output to `sink`, and answers jq's status for it.
+priv fn process(mut m: filter.Machine, input: json.Val, c: Cli, mut sink: Sink) -> i64 needs { filter.Crt, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let status = NO_OUTPUT
+    m.start(input)
+    while m.next() is .Some(v) {
+        if c.raw && v.kind() == json.STRING {
+            let d = m.h.bytes(v)
+            if c.style.ascii {
+                json.push_quoted(mut sink.out, d, true)
+            } else if c.raw0 && std.bytes.find_byte(d, 0, d.len(), 0) < d.len() {
+                m.error = m.h.fail_with("Cannot dump a string containing NUL with --raw-output0 option")
+                break
+            } else {
+                push_text_mode(mut sink.out, d, c.binary)
+            }
+            status = 0
+        } else {
+            if c.mode.seq { sink.out.push_byte(0x1e) }
+            json.push_value(mut sink.out, mut m.h, v, c.style)
+            status = if v.kind() == json.FALSE || v.kind() == json.NULL { FALSY } else { 0 }
+        }
+        if c.newline { sink.out.push_str(c.style.newline) }
+        if c.raw0 { sink.out.push_byte(0) }
+        if (c.unbuffered || sink.out.len() >= FLUSH_AT) && !sink.held {
+            std.sys.Stdio.write_out(sink.out)?
+            sink.out.clear()
+        }
+    }
+    if m.halted {
+        let code = m.exit_code
+        status = if code.kind() == json.INVALID { 0 } else { json.clamp_i32(m.h.f64_of(code)) }
+        let v = m.exit_message
+        if v.kind() == json.STRING {
+            m.stderr.push_bytes(m.h.bytes(v))
+        } else if v.kind() != json.NULL && v.kind() != json.INVALID {
+            let text = m.h.dump(v)
+            m.stderr.push_bytes(text)
+            m.stderr.push_byte('\n')
+        }
+    } else if m.error.kind() == json.INVALID {
+        let v = m.h.cells[m.error.bits]
+        let text = v.kind() == json.STRING
+        m.stderr.push_str("jq: error (at ${m.position()})")
+        m.stderr.push_str(if text { ": " } else { " (not a string): " })
+        // jq prints the message as a C string.
+        let shown = if text { std.bytes.Bytes.from_vec(m.h.bytes(v).to_vec()) } else { m.h.dump(v) }
+        m.stderr.push_bytes(shown.view_range(0, std.bytes.find_byte(shown, 0, shown.len(), 0)))
+        m.stderr.push_byte('\n')
+        status = UNKNOWN
+    }
+    if m.stderr.len() > 0 {
+        if m.input.messages.len() > 0 {
+            write_error(m.input.messages, c.binary)?
+            m.input.messages.clear()
+        }
+        if sink.held { push_text_mode(mut sink.err, m.stderr, c.binary) } else { write_error(m.stderr, c.binary)? }
+        m.stderr.clear()
+    }
+    status
+}
+
+priv fn exit_code(status: i64) -> u8 { (std.num.min(status, 2147483647) & 255).to_u8() }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { filter.Crt, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("jq: error: writing output failed: Invalid argument\r")
+                2
+            },
+        }
+    }
+}
+
+priv fn run() -> u8 needs { filter.Crt, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let h = json.Heap.new()
+    let c = Cli {
+        program: .None, files: [], positional: json.of_range(json.ARRAY, 0, 0), named: json.of_range(json.OBJECT, 0, 0), libraries: [],
+        mode: filter.InputMode { raw: false, slurp: false, stream: false, stream_errors: false, seq: false },
+        style: json.Style {
+            pretty: true, indent: 2, tab: false, sorted: false, ascii: false, color: false, colors: json.default_colors(), newline: "\r\n",
+        },
+        null_input: false, raw: false, raw0: false, newline: true, unbuffered: false, from_file: false, exit_status: false,
+        binary: false, color: false, plain: false, listing: false,
+    }
+    let stop = c.parse(mut h, std.os.args())
+    if stop.is_none() {
+        if std.sys.Env.var("JQ_COLORS") is .Some(codes) {
+            if !set_colors(mut c.style.colors, codes) { write_error("Failed to set $$JQ_COLORS\n", c.binary)? }
+        }
+        if c.program.is_none() {
+            let piped = !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(0)
+            if c.from_file || !piped { stop = .Some(short_usage()) } else { c.program = .Some(".") }
+        }
+    }
+    if stop is .Some(s) {
+        let out = std.bytes.Bytes.new()
+        push_text_mode(mut out, s.out, c.binary)
+        if out.len() > 0 { std.sys.Stdio.write_out(out)? }
+        write_error(s.err, c.binary)?
+        return s.status
+    }
+    let terminal = std.sys.Stdio.is_tty(1) && filter.enable_colors(filter.Crt.standard_handle(STDOUT)) && std.sys.Env.var("NO_COLOR").unwrap_or("").is_empty()
+    c.style.color = (c.color || terminal) && !c.plain
+    if c.binary { c.style.newline = "\n" }
+
+    let program = c.program.clone().unwrap_or(".")
+    if c.from_file {
+        match filter.read_file(program) {
+            .Err(why) => {
+                write_error("jq: Could not open $program: $why\n", c.binary)?
+                return 2
+            },
+            .Ok(data) => {
+                if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() {
+                    write_error("jq: program file contains NUL bytes\n", c.binary)?
+                    return 2
+                }
+                program = std.text.from_utf8_lossy(data)
+            },
+        }
+    }
+    let paths = c.paths()
+    let source = filter.Source { name: "<top-level>", text: std.bytes.of_str(program), errors: [] }
+    let tree = filter.Tree.new()
+    let root = filter.parse(mut source, mut tree, mut h)
+    if source.errors.is_empty() && tree.nodes[root.to_u64()].c == filter.NONE {
+        source.errors.push("jq: error: Top-level program not given (try \".\")")
+    }
+    let parsed = source.errors.is_empty()
+    let node = if parsed { tree.nodes[root.to_u64()] } else { filter.Node { kind: .Identity, a: 0, b: 0, c: 0, d: 0, start: 0, end: 0 } }
+
+    let linker = filter.Linker.new(move source)
+    if parsed { linker.program(mut tree, mut h, root, paths) }
+    let linked = parsed && linker.errors.is_empty()
+    let args = c.program_arguments(mut h)
+    let env = json.of_range(json.OBJECT, 0, 0)
+    // Reading the environment costs startup time, so only programs that mention it pay.
+    let mentioned = false
+    for module in linker.modules {
+        let d = module.source.text.view_of()
+        for word in [b"env", b"ENV"] { if std.bytes.find(d, 0, d.len(), word) < d.len() { mentioned = true } }
+    }
+    if mentioned {
+        for (name, value) in std.sys.Env.vars() {
+            let key = h.string(std.bytes.of_str(name))
+            let text = h.string(std.bytes.of_str(value))
+            env = h.set_key(env, key, text)
+        }
+    }
+    let errors: Vec<str> = []
+    for e in linker.modules[0].source.errors { errors.push(e.clone()) }
+    for e in linker.errors { errors.push(e.clone()) }
+    let compiler = filter.Compiler.new(move tree, move linker.modules, args, env)
+    if linked { compiler.program(mut h, node.b, node.c) }
+    for e in compiler.errors { errors.push(e.clone()) }
+    let count = errors.len()
+    if count > 0 {
+        let text = std.bytes.Bytes.new()
+        for e in errors {
+            text.push_str(e)
+            text.push_byte('\n')
+        }
+        text.push_str(if count > 1 { "jq: $count compile errors\n" } else { "jq: 1 compile error\n" })
+        write_error(text, c.binary)?
+        return exit_code(COMPILE)
+    }
+
+    if c.listing {
+        let text = std.bytes.Bytes.new()
+        push_text_mode(mut text, std.bytes.of_str(compiler.listing()), c.binary)
+        std.sys.Stdio.write_out(text)?
+    }
+
+    let independent = compiler.is_independent()
+    let names = c.files.clone()
+    if names.is_empty() { names.push("-") }
+    let m = filter.Machine.new(move h, move compiler, names, c.mode, c.binary, move paths)
+    m.debug_style = c.style.clone()
+    m.debug_style.pretty = false
+    m.debug_style.newline = "\n"
+    let sink = Sink.new(false)
+    let status = NO_OUTPUT
+    let last: Option<bool> = .None
+    let finished = false
+    let alone = c.files.len() == 1 && c.files[0] != "-" && !c.unbuffered && !c.null_input && !c.mode.slurp && !c.mode.stream && !c.mode.seq && !terminal
+    if alone && independent {
+        let wanted = std.num.parse_u64(std.sys.Env.var("JQB_THREADS").unwrap_or("")) ?? MOST_THREADS
+        let p = run_parallel(mut m, c, wanted)?
+        status = p.status
+        last = p.last
+        finished = p.done
+    }
+    if c.null_input {
+        status = process(mut m, json.of_kind(json.NULL), c, mut sink)?
+    } else if !finished {
+        loop {
+            if m.input.troubled {
+                m.input.settle(mut m.h)
+                if m.input.failures > 0 { break }
+            }
+            match m.read() {
+                .Value { value } => {
+                    status = process(mut m, value, c, mut sink)?
+                    if status <= 0 && status != NO_OUTPUT { last = .Some(status != FALSY) }
+                    if m.halted { break }
+                },
+                .End => { break },
+                .Bad => {
+                    if c.mode.seq {
+                        write_error("jq: ignoring parse error: ${m.input.error}\n", c.binary)?
+                        continue
+                    }
+                    write_error("jq: parse error: ${m.input.error}\n", c.binary)?
+                    status = UNKNOWN
+                    break
+                },
+            }
+        }
+    }
+    if !finished { m.input.settle(mut m.h) }
+    if m.input.failures > 0 { status = SYSTEM }
+    if m.input.messages.len() > 0 { write_error(m.input.messages, c.binary)? }
+    std.sys.Stdio.write_out(sink.out)?
+    if !c.exit_status { return if status > 0 { exit_code(status) } else { 0 } }
+    if status != NO_OUTPUT { return exit_code(if status < 0 { -status } else { status }) }
+    match last { .None => 4, .Some(truthy) => if truthy { 0 } else { 1 } }
+}
+
+/// Where this run looks for modules.
+priv fn Cli.paths(c: Cli) -> filter.Paths needs { filter.Crt, std.sys.Env } {
+    let search: Vec<str> = []
+    for dir in c.libraries { search.push(filter.full_path(dir)) }
+    if c.libraries.is_empty() { search = ["~/.jq", "$$ORIGIN/../lib/jq", "$$ORIGIN/../lib"] }
+    let home = std.sys.Env.var("HOME")
+    if home.is_none() { home = std.sys.Env.var("USERPROFILE") }
+    if home.is_none() {
+        if std.sys.Env.var("HOMEPATH") is .Some(path) { home = .Some("${std.sys.Env.var("HOMEDRIVE").unwrap_or("")}$path") }
+    }
+    let typed = match std.os.argv0_bytes() { .Some(d) => std.text.from_utf8_lossy(d), .None => "jq" }
+    let program = if c.from_file { filter.directory_of(c.program.clone().unwrap_or(".")) } else { "." }
+    filter.Paths { search, program: filter.full_path(program), binary: filter.directory_of(typed), home }
+}
+
+/// The object of named arguments, with `$ARGS` and `$JQ_BUILD_CONFIGURATION`.
+priv fn Cli.program_arguments(c: Cli, mut h: json.Heap) -> json.Val {
+    let named = h.string("named")
+    let positional = h.string("positional")
+    let both = h.set_key(json.of_range(json.OBJECT, 0, 0), positional, c.positional)
+    both = h.set_key(both, named, c.named)
+    let key = h.string("ARGS")
+    let r = h.set_key(c.named, key, both)
+    let build = h.string("JQ_BUILD_CONFIGURATION")
+    if h.find(r, build) == r.size() {
+        let text = h.string(std.bytes.of_str(BUILD))
+        r = h.set_key(r, build, text)
+    }
+    r
+}

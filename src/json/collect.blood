@@ -1,0 +1,184 @@
+/// Frees what a long program no longer uses: marks the cells and bytes that values still reach, then
+/// slides them together. Handles are rewritten through counts of the live ones before each place, so
+/// slices and shared arrays keep sharing.
+namespace jqb.json
+
+/// Which places of one buffer are live, and where they go.
+priv struct Live {
+    priv base: u64,
+    /// One bit for each place from `base` on.
+    priv bits: Vec<u64>,
+    /// Live places before each word of `bits`.
+    priv before: Vec<u64>,
+}
+
+pub struct Collector {
+    priv cells: Live,
+    priv text: Live,
+    priv work: Vec<Val>,
+    /// The places of the headers met, with their contents. Containers keep their spare room, or a large
+    /// one would be copied to a new place after every collection.
+    priv headers: Vec<(u64, Val)>,
+}
+
+priv fn Live.new(base: u64, end: u64) -> Live { Live { base, bits: Vec.filled<u64>((end - base) / 64 + 1, 0), before: [] } }
+
+/// Marks `[from, to)`, which is not empty.
+priv fn Live.mark(mut l: Live, from: u64, to: u64) {
+    let a = from - l.base
+    let b = to - l.base - 1
+    let first = a >> 6
+    let last = b >> 6
+    let low = std.u64.MAX << (a & 63)
+    let high = std.u64.MAX >> (63 - (b & 63))
+    if first == last {
+        l.bits[first] = l.bits[first] | (low & high)
+        return
+    }
+    l.bits[first] = l.bits[first] | low
+    for i in first + 1..last { l.bits[i] = std.u64.MAX }
+    l.bits[last] = l.bits[last] | high
+}
+
+@inline
+priv fn Live.has(l: Live, at: u64) -> bool { at >= l.base && (l.bits[(at - l.base) >> 6] >> ((at - l.base) & 63)) & 1 == 1 }
+
+/// Counts the live places and answers how many there are.
+priv fn Live.count(mut l: Live) -> u64 {
+    let n: u64 = 0
+    l.before = Vec.with_capacity<u64>(l.bits.len())
+    for w in l.bits {
+        l.before.push(n)
+        n += w.popcount()
+    }
+    n
+}
+
+@inline
+priv fn Live.moved(l: Live, at: u64) -> u64 {
+    if at < l.base { return at }
+    let i = at - l.base
+    let word = l.bits[i >> 6] & ((1u64 << (i & 63)) - 1)
+    l.base + l.before[i >> 6] + word.popcount()
+}
+
+pub fn Collector.new(h: Heap) -> Collector {
+    Collector { cells: Live.new(h.cells_base, h.cells.len()), text: Live.new(h.text_base, h.text.len()), work: [], headers: [] }
+}
+
+/// Keeps the text `[from, to)`.
+pub fn Collector.keep_text(mut c: Collector, from: u64, to: u64) { 
+    let first = std.num.max(from, c.text.base)
+    if first < to { c.text.mark(first, to) }
+}
+
+/// Keeps `v` and all it reaches.
+pub fn Collector.keep(mut c: Collector, mut h: Heap, v: Val) {
+    c.reach(mut h, v)
+    while c.work.len() > 0 {
+        let next = c.work[c.work.len() - 1]
+        c.work.truncate(c.work.len() - 1)
+        c.reach(mut h, next)
+    }
+}
+
+@inline
+priv fn Collector.reach(mut c: Collector, mut h: Heap, v: Val) {
+    let k = v.kind()
+    if k == STRING || (k == NUMBER && v.is_literal()) {
+        if v.bits >= c.text.base && v.size() > 0 { c.text.mark(v.bits, v.bits + v.size()) }
+        return
+    }
+    let count: u64 = 0
+    if k == ARRAY { count = v.size() } else if k == OBJECT { count = 2 * v.size() } else if k == INVALID && v.meta & HAS_MESSAGE != 0 { count = 1 }
+    if count == 0 || v.bits < c.cells.base { return }
+    if k != INVALID && v.meta & GROWN != 0 {
+        let head = h.cells[v.bits - 1]
+        if head.meta != 0 {
+            c.headers.push((v.bits - 1, head))
+            // Until it is written back it must not look like a value.
+            h.cells[v.bits - 1] = Val { meta: 0, bits: 0 }
+            c.cells.mark(v.bits - 1, v.bits)
+        }
+    }
+    let i = v.bits - c.cells.base
+    let end = i + count
+    while i < end {
+        let bit = 1u64 << (i & 63)
+        if c.cells.bits[i >> 6] & bit == 0 {
+            c.cells.bits[i >> 6] = c.cells.bits[i >> 6] | bit
+            let x = h.cells[c.cells.base + i]
+            // Plain numbers and constants reach nothing.
+            if x.meta > NUMBER { c.work.push(x) }
+        }
+        i += 1
+    }
+}
+
+/// Moves everything kept together. After this, every handle must go through [[Collector.moved]].
+pub fn Collector.slide(mut c: Collector, mut h: Heap) {
+    for (at, head) in c.headers {
+        // Cells after the longest version in use hold nothing any more.
+        for i in at + 1..at + 1 + head.bits { if !c.cells.has(i) { h.cells[i] = of_kind(NULL) } }
+        c.cells.mark(at, at + 1 + head.bits)
+    }
+    for g in h.growing { if g.room > 0 && c.text.has(g.at) { c.text.mark(g.at, g.at + g.room) } }
+    let cells = c.cells.count()
+    let text = c.text.count()
+    let to = c.cells.base
+    for w in 0..c.cells.bits.len() {
+        let left = c.cells.bits[w]
+        while left != 0 {
+            let at = c.cells.base + 64 * w + left.trailing_zeros()
+            left = left & (left - 1)
+            h.cells[to] = c.moved(h.cells[at])
+            to += 1
+        }
+    }
+    h.cells.truncate(c.cells.base + cells)
+    for (at, head) in c.headers { h.cells[c.cells.moved(at)] = head }
+    to = c.text.base
+    let from: u64 = 0
+    let end = 64 * c.text.bits.len()
+    loop {
+        from = c.text.next(from, true)
+        if from >= end { break }
+        let stop = c.text.next(from, false)
+        if c.text.base + from != to { h.text.copy_within(to, c.text.base + from, stop - from) }
+        to += stop - from
+        from = stop
+    }
+    h.text.truncate(c.text.base + text)
+    let growing = h.growing
+    h.forget()
+    for i in 0..growing.len() {
+        let g = growing[i]
+        if g.room > 0 && c.text.has(g.at) { h.growing[i] = Growing { at: c.text.moved(g.at), used: g.used, room: g.room } }
+    }
+}
+
+/// The first place at or after `from` that is live, or that is not.
+priv fn Live.next(l: Live, from: u64, live: bool) -> u64 {
+    let w = from >> 6
+    if w >= l.bits.len() { return from }
+    let word = (if live { l.bits[w] } else { ~l.bits[w] }) & (std.u64.MAX << (from & 63))
+    while word == 0 {
+        w += 1
+        if w == l.bits.len() { return 64 * w }
+        word = if live { l.bits[w] } else { ~l.bits[w] }
+    }
+    64 * w + word.trailing_zeros()
+}
+
+/// Where `v` is after [[Collector.slide]].
+@inline
+pub fn Collector.moved(c: Collector, v: Val) -> Val {
+    let k = v.kind()
+    if k == STRING || (k == NUMBER && v.is_literal()) { return Val { meta: v.meta, bits: if v.size() == 0 { 0 } else { c.text.moved(v.bits) } } }
+    if k == ARRAY || k == OBJECT { return Val { meta: v.meta, bits: if v.size() == 0 { v.bits } else { c.cells.moved(v.bits) } } }
+    if k == INVALID && v.meta & HAS_MESSAGE != 0 { return Val { meta: v.meta, bits: c.cells.moved(v.bits) } }
+    v
+}
+
+/// Where the kept text at `at` is after [[Collector.slide]].
+pub fn Collector.moved_text(c: Collector, at: u64) -> u64 { c.text.moved(at) }

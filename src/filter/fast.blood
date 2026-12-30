@@ -1,0 +1,117 @@
+/// Builtins that jq writes in its own language and this program computes directly, with the same
+/// results, order of effects and errors.
+namespace jqb.filter
+
+/// The builtins that have both a native here and a definition in `BUILTINS`.
+const FAST: Vec<str> = ["add", "join", "ascii_downcase", "ascii_upcase", "to_entries", "from_entries"]
+
+/// The error of `.[]` on something else than a container.
+priv fn Machine.not_iterable(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    let shown = m.h.brief(v)
+    m.h.fail_with("Cannot iterate over ${jqb.json.kind_name(v)} ($shown)")
+}
+
+priv fn holds_items(v: jqb.json.Val) -> bool { v.kind() == jqb.json.ARRAY || v.kind() == jqb.json.OBJECT }
+
+/// The value at position `i` of a container.
+@inline
+priv fn Machine.item(m: Machine, v: jqb.json.Val, i: u64) -> jqb.json.Val {
+    (if v.kind() == jqb.json.OBJECT { m.h.cells[v.bits + 2 * i + 1] } else { m.h.cells[v.bits + i] }).shared()
+}
+
+/// `add`, which is `reduce .[] as $x (null; . + $x)`.
+pub fn Machine.sum(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    if !holds_items(v) { return m.not_iterable(v) }
+    let r = jqb.json.of_kind(jqb.json.NULL)
+    for i in 0..v.size() {
+        let x = m.item(v, i)
+        r = m.h.binary(.Add, r, x)
+        if r.kind() == jqb.json.INVALID { return r }
+    }
+    r
+}
+
+/// `join`: null counts as nothing; numbers and booleans as their text.
+pub fn Machine.join(mut m: Machine, v: jqb.json.Val, by: jqb.json.Val) -> jqb.json.Val {
+    if !holds_items(v) { return m.not_iterable(v) }
+    let r = m.h.string("")
+    for i in 0..v.size() {
+        let x = m.item(v, i)
+        let k = x.kind()
+        if i > 0 {
+            r = m.h.binary(.Add, r, by)
+            if r.kind() == jqb.json.INVALID { return r }
+        }
+        if k == jqb.json.NULL { continue }
+        if k == jqb.json.STRING {
+            r = m.h.concat_text(r, x)
+            continue
+        }
+        if k == jqb.json.ARRAY || k == jqb.json.OBJECT { return m.h.binary(.Add, r, x) }
+        let text = m.h.dump(x)
+        let shown = m.h.string(text)
+        r = m.h.concat_text(r, shown)
+    }
+    r
+}
+
+/// `ascii_downcase`, or `ascii_upcase` when `up`.
+pub fn Machine.change_case(mut m: Machine, v: jqb.json.Val, up: bool) -> jqb.json.Val {
+    if v.kind() != jqb.json.STRING { return m.h.fail_with("explode input must be a string") }
+    let first: u8 = if up { 'a' } else { 'A' }
+    let d = m.h.bytes(v).to_vec()
+    for i in 0..d.len() {
+        let c = d[i]
+        // One comparison and no branch, so that whole vectors go at once.
+        d[i] = c ^ (if c.wrapping_sub(first) < 26 { 32u8 } else { 0u8 })
+    }
+    let r = m.h.string(d)
+    r.meta = r.meta | (v.meta & jqb.json.PLAIN)
+    r
+}
+
+pub fn Machine.to_entries(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    if !holds_items(v) { return m.h.type_error(v, "has no keys") }
+    let out: Vec<jqb.json.Val> = Vec.with_capacity<jqb.json.Val>(v.size())
+    for i in 0..v.size() {
+        let key = if v.kind() == jqb.json.OBJECT { m.h.cells[v.bits + 2 * i] } else { number(i.to_f64()) }
+        let item = m.item(v, i)
+        let at = m.h.cells.len()
+        m.h.cells.push(m.names[NAME_KEY])
+        m.h.cells.push(key)
+        m.h.cells.push(m.names[NAME_VALUE])
+        m.h.cells.push(item)
+        out.push(jqb.json.of_range(jqb.json.OBJECT, at, 2))
+    }
+    m.h.array_of(out)
+}
+
+/// The key of an entry: the first of `.key`, `.Key` and `.name` that is neither null nor false, or
+/// else `.Name`.
+priv fn Machine.entry_key(mut m: Machine, x: jqb.json.Val) -> jqb.json.Val {
+    for name in [m.names[NAME_KEY], m.names[NAME_CAPITAL_KEY], m.names[NAME_NAME]] {
+        let k = m.h.get(x, name)
+        if k.kind() == jqb.json.INVALID || k.kind() > jqb.json.FALSE { return k }
+    }
+    m.h.get(x, m.names[NAME_CAPITAL_NAME])
+}
+
+pub fn Machine.from_entries(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val {
+    if !holds_items(v) { return m.not_iterable(v) }
+    let r = jqb.json.of_range(jqb.json.OBJECT, 0, 0)
+    for i in 0..v.size() {
+        let x = m.item(v, i)
+        let key = m.entry_key(x)
+        if key.kind() == jqb.json.INVALID { return key }
+        let has = m.has(x, m.names[NAME_VALUE])
+        if has.kind() == jqb.json.INVALID { return has }
+        let item = m.h.get(x, if has.kind() == jqb.json.TRUE { m.names[NAME_VALUE] } else { m.names[NAME_CAPITAL_VALUE] })
+        if item.kind() == jqb.json.INVALID { return item }
+        if key.kind() != jqb.json.STRING {
+            let shown = m.h.brief(key)
+            return m.h.fail_with("Cannot use ${jqb.json.kind_name(key)} ($shown) as object key")
+        }
+        r = m.h.put(r, key, item.shared())
+    }
+    r
+}

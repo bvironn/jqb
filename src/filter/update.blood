@@ -1,0 +1,201 @@
+/// Assignments in place. jq defines `|=` and `=` with `reduce path(paths) as $p (...)`; the code here
+/// does the same steps on slots of the frame, so that a value nobody else holds is changed where it is.
+///
+/// While a path is being recorded, jq's own definitions run instead, because their errors show.
+namespace jqb.filter
+
+/// Natives that answer one value and keep nothing of their input.
+priv const PLAIN_NATIVES: Vec<str> = [
+    "length", "tostring", "tojson", "type", "format", "ascii_downcase", "ascii_upcase", "tonumber", "floor", "not", "utf8bytelength", "trim", "ltrim", "rtrim",
+]
+
+/// Whether a call names one of those, and not something the program defines.
+priv fn Compiler.is_plain_native(mut c: Compiler, n: Node) -> bool {
+    let name = c.tree.names[n.a.to_u64()].clone()
+    if !PLAIN_NATIVES.contains(name) { return false }
+    let args = c.tree.items(n.b)
+    let at = c.scope
+    while at != NONE {
+        let b = c.bindings[at.to_u64()]
+        if b.kind != .Variable && c.tree.names[b.name.to_u64()] == name { return false }
+        at = b.outer
+    }
+    if c.module_function(name, args.len()).is_some() { return false }
+    for a in args { if !c.is_single(c.tree.nodes[a.to_u64()].a) { return false } }
+    true
+}
+
+/// Whether `node` certainly gives one output or an error.
+priv fn Compiler.is_single(mut c: Compiler, node: u32) -> bool {
+    let n = c.tree.nodes[node.to_u64()]
+    match n.kind {
+        .Const | .Var | .Identity => true,
+        .Index => n.c == 0 && c.is_single(n.a) && c.is_single(n.b),
+        .Binary | .Pipe => c.is_single(n.a) && c.is_single(n.b),
+        .Negate => c.is_single(n.a),
+        .Call => c.is_plain_native(n),
+        _ => false,
+    }
+}
+
+/// Whether `node` is certainly one path.
+priv fn Compiler.is_single_path(mut c: Compiler, node: u32) -> bool {
+    let n = c.tree.nodes[node.to_u64()]
+    match n.kind {
+        .Identity => true,
+        .Index => n.c == 0 && c.is_single_path(n.a) && c.is_single(n.b),
+        .Slice => n.d == 0 && c.is_single_path(n.a) && c.is_single(n.b) && c.is_single(n.c),
+        .Pipe => c.is_single_path(n.a) && c.is_single_path(n.b),
+        _ => false,
+    }
+}
+
+/// Whether `node` never looks at its input.
+priv fn Compiler.ignores_input(c: Compiler, node: u32) -> bool {
+    let n = c.tree.nodes[node.to_u64()]
+    match n.kind {
+        .Const | .Var => true,
+        .Index | .Binary => c.ignores_input(n.a) && c.ignores_input(n.b),
+        .Negate | .Pipe => c.ignores_input(n.a),
+        _ => false,
+    }
+}
+
+/// Leaves the input in place and puts it on top once more for `node` to read.
+pub fn Compiler.lend(mut c: Compiler, node: u32) { c.emit(if c.ignores_input(node) { .Borrow } else { .Dup }, 0, 0) }
+
+/// Calls jq's definition of the operator `name`.
+priv fn Compiler.defined_operator(mut c: Compiler, mut h: jqb.json.Heap, name: str, args: Vec<u32>) {
+    let plain = std.mem.replace(mut c.plain, true)
+    c.call_builtin(mut h, name, args)
+    c.plain = plain
+}
+
+/// The path of `paths` on the value on top, which stays, into slot `into`.
+priv fn Compiler.store_path(mut c: Compiler, mut h: jqb.json.Heap, paths: u32, into: u32, single: bool) {
+    c.emit(if single { .Borrow } else { .Dup }, 0, 0)
+    c.emit(.PathBegin, 0, 0)
+    c.argument(mut h, paths)
+    c.emit(.PathEnd, 0, 0)
+    c.emit(.Store, into, 0)
+}
+
+/// `paths |= update`.
+pub fn Compiler.modify(mut c: Compiler, mut h: jqb.json.Heap, args: Vec<u32>) {
+    if c.plain {
+        c.defined_operator(mut h, "_modify", args)
+        return
+    }
+    let paths = c.tree.nodes[args[0].to_u64()].a
+    let update = c.tree.nodes[args[1].to_u64()].a
+    let recording = c.branch(.Untracked, 0, 0)
+    let root = c.slot()
+    let path = c.slot()
+    let mark = c.slot()
+    if c.is_single_path(paths) {
+        c.emit(.Mark, mark, 0)
+        c.store_path(mut h, paths, path, true)
+        c.emit(.Commit, mark, 0)
+        c.emit(.Store, root, 0)
+        let empty = c.branch(.Fork, 0, 0)
+        c.emit(.UpdateGet, root, path)
+        c.argument(mut h, update)
+        c.emit(.Commit, mark, 0)
+        c.emit(.UpdateSet, root, path)
+        let done = c.branch(.Jump, 0, 0)
+        c.land(empty)
+        c.emit(.UpdateDelete, root, path)
+        c.land(done)
+    } else {
+        let gone = c.slot()
+        c.emit(.Dup, 0, 0)
+        c.emit(.Store, root, 0)
+        c.emit(.Dup, 0, 0)
+        let none = c.constant(jqb.json.of_range(jqb.json.ARRAY, 0, 0))
+        c.emit(.Const, none, 0)
+        c.emit(.Store, gone, 0)
+        let end = c.branch(.Fork, 0, 0)
+        c.store_path(mut h, paths, path, false)
+        c.emit(.Mark, mark, 0)
+        let empty = c.branch(.Fork, 0, 0)
+        c.emit(.UpdateGet, root, path)
+        c.argument(mut h, update)
+        c.emit(.Commit, mark, 0)
+        c.emit(.UpdateSet, root, path)
+        c.emit(.Store, root, 0)
+        c.emit(.Backtrack, 0, 0)
+        c.land(empty)
+        c.emit(.UpdateSkip, gone, path)
+        c.land(end)
+        c.emit(.Take, root, 0)
+        c.emit(.UpdateFinish, gone, 0)
+    }
+    let after = c.branch(.Jump, 0, 0)
+    c.land(recording)
+    c.defined_operator(mut h, "_modify", args)
+    c.land(after)
+}
+
+/// `paths = value`, for each value.
+pub fn Compiler.assign(mut c: Compiler, mut h: jqb.json.Heap, args: Vec<u32>) {
+    if c.plain {
+        c.defined_operator(mut h, "_assign", args)
+        return
+    }
+    let paths = c.tree.nodes[args[0].to_u64()].a
+    let value = c.tree.nodes[args[1].to_u64()].a
+    let recording = c.branch(.Untracked, 0, 0)
+    let root = c.slot()
+    let path = c.slot()
+    let item = c.slot()
+    c.lend(value)
+    c.argument(mut h, value)
+    c.emit(.Store, item, 0)
+    if c.is_single_path(paths) {
+        let mark = c.slot()
+        c.emit(.Mark, mark, 0)
+        c.store_path(mut h, paths, path, true)
+        c.emit(.Commit, mark, 0)
+        c.emit(.Store, root, 0)
+        c.emit(.UpdateItem, item, 0)
+        c.emit(.UpdateSet, root, path)
+    } else {
+        c.emit(.Dup, 0, 0)
+        c.emit(.Store, root, 0)
+        let end = c.branch(.Fork, 0, 0)
+        c.store_path(mut h, paths, path, false)
+        c.emit(.UpdateItem, item, 0)
+        c.emit(.UpdateSet, root, path)
+        c.emit(.Store, root, 0)
+        c.emit(.Backtrack, 0, 0)
+        c.land(end)
+        c.emit(.Take, root, 0)
+    }
+    let after = c.branch(.Jump, 0, 0)
+    c.land(recording)
+    c.defined_operator(mut h, "_assign", args)
+    c.land(after)
+}
+
+/// Drops every fork made since the count in `mark`, as `break` does.
+pub fn Machine.commit(mut m: Machine, mark: u64) {
+    if m.fork_count == mark { return }
+    let f = m.forks[mark]
+    m.data_floor = f.data_floor
+    m.frame_floor = f.frame_floor
+    m.fork_count = mark
+    // Every link goes down, so nothing above the top is in use.
+    m.data_end = std.num.max(m.top + 1, m.data_floor)
+}
+
+/// Sets the value at the path in slot `path` of the value in slot `root`, which leaves its slot.
+pub fn Machine.update(mut m: Machine, root: u64, path: u64, item: jqb.json.Val) -> jqb.json.Val {
+    let v = std.mem.replace(mut m.frames[root], jqb.json.of_kind(jqb.json.NULL))
+    m.h.update_path(v, m.frames[path], item)
+}
+
+/// Deletes the paths of `list` from `v`.
+pub fn Machine.drop_paths(mut m: Machine, v: jqb.json.Val, list: Vec<jqb.json.Val>) -> jqb.json.Val {
+    let paths = m.h.array_of(list)
+    m.h.delete_paths(v, paths)
+}

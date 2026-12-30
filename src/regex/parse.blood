@@ -1,0 +1,1573 @@
+/// Regular expressions as jq sees them: Oniguruma 6.9.9 with `ONIG_SYNTAX_PERL_NG` over UTF-8.
+/// Error messages, and what each escape means, follow `regparse.c`.
+namespace jqb.regex
+
+/// The flags of jq's modifier string that change a pattern or a search.
+@derive(Copy, Eq)
+pub struct Options {
+    pub ignore_case: bool = false,
+    pub extended: bool = false,
+    /// The dot also matches a newline.
+    pub dot_all: bool = false,
+    /// `^` and `$$` match only at the ends of the text.
+    pub single_line: bool = true,
+    pub longest: bool = false,
+    pub not_empty: bool = false,
+}
+
+pub const INFINITE: u32 = 4294967295
+
+@derive(Copy, Eq)
+pub enum Shape {
+    Empty,
+    /// Never matches. a: 1 when it also takes no room, 0 for a code point no text can hold.
+    Never,
+    /// a: first of `b` code points in `points`
+    Text,
+    /// a: 1 when a newline matches too
+    Any,
+    /// a: class
+    Class,
+    /// a: which [[Anchor]]
+    Assert,
+    /// Children in `kids[a..a + b]`
+    List, Choice,
+    /// a: child, b: least, c: most, d: 1 for lazy
+    Repeat,
+    /// a: child, b: group number
+    Group,
+    /// a: child
+    Atomic, Ahead, NotAhead, Behind, NotBehind, Absent,
+    /// Alternatives in `kids[a..a + b]`, as group numbers
+    Backref,
+    /// a: condition node, b: then, c: else
+    Conditional,
+    /// Group numbers in `kids[a..a + b]`, any of which must have matched
+    HasGroup,
+    /// a: group number, or b: name
+    Call,
+    Keep, Newline, Cluster,
+}
+
+@derive(Copy, Eq)
+pub enum Anchor { TextStart, TextEnd, TextEndOrNewline, LineStart, LineEnd, SearchStart, Word, NotWord, Cluster, NotCluster }
+
+@derive(Copy)
+pub struct Node {
+    pub shape: Shape,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    pub ignore_case: bool,
+}
+
+/// A set of code points: sorted inclusive ranges, negated when `not`.
+pub struct Class {
+    pub ranges: Vec<(u32, u32)>,
+    pub not: bool,
+    /// Longer texts a member can stand for when case is ignored.
+    pub folded: Vec<Vec<u32>>,
+    /// Membership of the first 128 code points.
+    pub ascii: [u64; 2],
+}
+
+pub struct Error {
+    pub message: str,
+}
+
+pub struct Parsed {
+    pub nodes: Vec<Node>,
+    pub kids: Vec<u32>,
+    pub points: Vec<u32>,
+    pub classes: Vec<Class>,
+    /// Name of each group, or empty. Group 0 is the whole match.
+    pub names: Vec<str>,
+    /// Node of each group's body, by number.
+    pub groups: Vec<u32>,
+    pub calls: Vec<str>,
+    pub root: u32,
+}
+
+priv const MAX_REPEAT: u64 = 100000
+/// jq lowers Oniguruma's nesting limit to this.
+priv const MAX_NESTING: u64 = 1024
+
+@derive(Copy, Eq)
+priv enum Token {
+    End, Char, Byte, Point, AnyChar, Type, Property, Backref, Call, Anchor, Repeat, Interval, Open, Close, Bar, OpenClass, Quote,
+    Keep, Newline, NotNewline, TrueAny, Cluster,
+}
+
+priv struct Parser {
+    priv p: Parsed,
+    priv d: Vec<u8>,
+    priv at: u64,
+    priv o: Options,
+    priv nesting: u64,
+    // The current token.
+    priv token: Token,
+    priv value: u32,
+    priv not: bool,
+    priv least: u32,
+    priv most: u32,
+    priv lazy: bool,
+    priv possessive: bool,
+    priv numbers: Vec<u32>,
+    priv name: str,
+    /// Base of the code points left in a `\x{41 42}` sequence, or 0.
+    priv sequence: u32,
+    /// The next item is the first of a conditional, where even `(?:^)` can be repeated.
+    priv leading: bool,
+}
+
+priv fn bad(message: str) -> Error { Error { message: message.clone() } }
+
+/// Parses `pattern`, which is valid UTF-8.
+pub fn parse(pattern: [u8], o: Options) -> Parsed fails { Error } {
+    let p = Parser {
+        p: Parsed { nodes: [], kids: [], points: [], classes: [], names: [""], groups: [0], calls: [], root: 0 },
+        d: pattern.to_vec(), at: 0, o, nesting: 0, token: .End, value: 0, not: false, least: 0, most: 0, lazy: false, possessive: false,
+        numbers: [], name: "", sequence: 0, leading: false,
+    }
+    p.advance()?
+    let root = p.choices()?
+    if p.token != .End { fail bad("unmatched close parenthesis") }
+    p.p.root = root
+    p.p.groups[0] = root
+    p.finish()?
+    p.p
+}
+
+// Characters
+
+@inline
+priv fn Parser.done(p: Parser) -> bool { p.at >= p.d.len() }
+
+@inline
+priv fn Parser.peek(p: Parser) -> u8 { if p.at < p.d.len() { p.d[p.at] } else { 0 } }
+
+priv fn Parser.next_point(mut p: Parser) -> u32 {
+    let (cp, n) = decode(p.d, p.at)
+    p.at += n
+    cp
+}
+
+/// The code point at `at` and its size. Bytes that start no character count as themselves.
+@inline
+pub fn decode(d: [u8], at: u64) -> (u32, u64) {
+    let c = d[at].to_u32()
+    if c < 0xc0 { return (c, 1) }
+    let n: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    if at + n > d.len() { return (c, 1) }
+    let cp = c & (0x7f >> n.to_u32())
+    for i in 1..n { cp = (cp << 6) | (d[at + i] & 0x3f).to_u32() }
+    (cp, n)
+}
+
+priv fn hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 99 }
+}
+
+/// Reads up to `most` digits of `base`.
+priv fn Parser.digits(mut p: Parser, base: u32, most: u64) -> u64 {
+    let v: u64 = 0
+    let n: u64 = 0
+    while n < most && !p.done() && hex_value(p.peek()) < base {
+        v = v * base.to_u64() + hex_value(p.peek()).to_u64()
+        p.at += 1
+        n += 1
+    }
+    v
+}
+
+priv fn Parser.count_number(mut p: Parser) -> u64 fails { Error } {
+    let v: u64 = 0
+    while !p.done() && p.peek() >= '0' && p.peek() <= '9' {
+        v = v * 10 + (p.peek() - '0').to_u64()
+        if v > MAX_REPEAT { fail bad("too big number for repeat range") }
+        p.at += 1
+    }
+    v
+}
+
+/// The character after a backslash that has no other meaning.
+priv fn Parser.escaped(mut p: Parser) -> u32 fails { Error } {
+    let c = p.next_point()
+    if c == 'c' {
+        if p.done() { fail bad("end pattern at control") }
+        let x = p.next_point()
+        if x == '?' { return 0x7f }
+        if x == '\\' {
+            if p.done() { fail bad("end pattern at escape") }
+            x = p.escaped()?
+        }
+        return x & 0x9f
+    }
+    if c >= 128 { return c }
+    match c.to_u8() { 'n' => 10, 't' => 9, 'r' => 13, 'f' => 12, 'a' => 7, 'b' => 8, 'e' => 27, _ => c }
+}
+
+// Tokens
+
+priv fn Parser.set_char(mut p: Parser, c: u32) {
+    p.token = .Char
+    p.value = c
+}
+
+/// Reads the next token outside a class.
+priv fn Parser.advance(mut p: Parser) fails { Error } {
+    loop {
+        if p.sequence != 0 {
+            while !p.done() && (p.peek() == ' ' || p.peek() == '\n') { p.at += 1 }
+            if p.peek() == '}' {
+                p.at += 1
+                p.sequence = 0
+            } else {
+                p.value = p.digits(p.sequence, if p.sequence == 16 { 8 } else { 11 }).to_u32()
+                p.token = .Point
+                return
+            }
+        }
+        if p.done() {
+            p.token = .End
+            return
+        }
+        let start = p.at
+        let c = p.next_point()
+        p.set_char(c)
+        if c >= 128 { return }
+        match c.to_u8() {
+            '\\' => {
+                if p.done() { fail bad("end pattern at escape") }
+                p.escape_token()?
+                return
+            },
+            '.' => { p.token = .AnyChar },
+            '*' => { p.repeat(0, INFINITE) },
+            '+' => { p.repeat(1, INFINITE) },
+            '?' => { p.repeat(0, 1) },
+            '{' => { p.interval()? },
+            '|' => { p.token = .Bar },
+            '[' => { p.token = .OpenClass },
+            ')' => { p.token = .Close },
+            '^' => { p.anchor(if p.o.single_line { .TextStart } else { .LineStart }) },
+            '$' => { p.anchor(if p.o.single_line { .TextEndOrNewline } else { .LineEnd }) },
+            '(' => {
+                p.token = .Open
+                if p.peek() == '?' && p.at + 1 < p.d.len() {
+                    if p.d[p.at + 1] == '#' {
+                        p.at += 2
+                        loop {
+                            if p.done() { fail bad("end pattern in group") }
+                            let x = p.next_point()
+                            if x == ')' { break }
+                            if x == '\\' && !p.done() { let _ = p.next_point() }
+                        }
+                        continue
+                    }
+                    p.call_group()?
+                }
+            },
+            '#' => {
+                if p.o.extended {
+                    while !p.done() && p.next_point() != 10 {}
+                    continue
+                }
+            },
+            ' ' | '\t' | '\n' | '\r' | '\x0c' => { if p.o.extended { continue } },
+            _ => {},
+        }
+        let _ = start
+        return
+    }
+}
+
+priv fn Parser.anchor(mut p: Parser, a: Anchor) {
+    p.token = .Anchor
+    p.value = anchor_number(a)
+}
+
+priv const ANCHORS: [Anchor; 10] = [
+    .TextStart, .TextEnd, .TextEndOrNewline, .LineStart, .LineEnd, .SearchStart, .Word, .NotWord, .Cluster, .NotCluster,
+]
+
+priv fn anchor_number(a: Anchor) -> u32 {
+    for i in 0..ANCHORS.len() { if ANCHORS[i] == a { return i.to_u32() } }
+    0
+}
+
+pub fn anchor_of(n: u32) -> Anchor { ANCHORS[n.to_u64()] }
+
+priv fn Parser.repeat(mut p: Parser, least: u32, most: u32) {
+    p.token = .Repeat
+    p.least = least
+    p.most = most
+    p.greed()
+}
+
+/// Reads the `?` or `+` after a quantifier.
+priv fn Parser.greed(mut p: Parser) {
+    p.lazy = false
+    p.possessive = false
+    if p.peek() == '?' && !p.done() {
+        p.lazy = true
+        p.at += 1
+    } else if p.peek() == '+' && !p.done() {
+        p.possessive = true
+        p.at += 1
+    }
+}
+
+/// `{n}`, `{n,}` or `{n,m}`. Anything else is a plain brace.
+priv fn Parser.interval(mut p: Parser) fails { Error } {
+    let start = p.at
+    let least = p.count_number()?
+    let most = least
+    let ok = p.at > start
+    if ok && p.peek() == ',' {
+        p.at += 1
+        let from = p.at
+        most = p.count_number()?
+        if p.at == from { most = INFINITE.to_u64() }
+    }
+    if !ok || p.peek() != '}' {
+        p.at = start
+        return
+    }
+    p.at += 1
+    if least > most { fail bad("upper is smaller than lower in repeat range") }
+    p.token = .Interval
+    p.least = least.to_u32()
+    p.most = most.to_u32()
+    p.greed()
+}
+
+/// `(?&name)`, `(?1)`, `(?+1)`, `(?-1)` and `(?R)`; leaves the position alone for other groups.
+priv fn Parser.call_group(mut p: Parser) fails { Error } {
+    let c = p.d[p.at + 1]
+    let after: u8 = if p.at + 2 < p.d.len() { p.d[p.at + 2] } else { 0 }
+    if c == 'R' {
+        // Oniguruma leaves the closing parenthesis unread here.
+        p.at += 2
+        if p.peek() != ')' { fail bad("undefined group option") }
+        p.token = .Call
+        p.name = ""
+        p.value = 0
+        return
+    }
+    let number = (c >= '0' && c <= '9') || ((c == '-' || c == '+') && after >= '0' && after <= '9')
+    if c != '&' && !number { return }
+    p.at += if c == '&' { 2 } else { 1 }
+    let name = p.group_name(')', number)?
+    p.token = .Call
+    p.name = name.clone()
+    if number {
+        p.value = p.relative(name, "undefined group <$name> reference")?
+        p.name = ""
+    }
+}
+
+/// Turns `3`, `-1` or `+1` into a group number.
+priv fn Parser.relative(p: Parser, text: str, why: str) -> u32 fails { Error } {
+    let n = std.num.parse_i64(if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }) ?? 0
+    let known = p.p.names.len().to_i64() - 1
+    if text.starts_with("-") { n = known + 1 + n }
+    if text.starts_with("+") { n = known + n }
+    if n < 0 { fail bad(why) }
+    n.to_u32()
+}
+
+/// Reads a name up to `close`. A `reference` may be a number.
+priv fn Parser.group_name(mut p: Parser, close: u8, reference: bool) -> str fails { Error } {
+    let from = p.at
+    while !p.done() && p.peek() != close && p.peek() != ')' { p.next_point() }
+    let name = std.text.from_utf8_lossy(p.d.view_range(from, p.at))
+    if name.is_empty() { fail bad("group name is empty") }
+    if p.done() || p.peek() != close { fail bad("invalid group name <$name>") }
+    p.at += 1
+    let first = name.byte(0)
+    let signed = first == '-' || first == '+'
+    let numeric = (first >= '0' && first <= '9') || (signed && reference)
+    if numeric {
+        if !reference { fail bad("invalid group name <$name>") }
+        for i in (if signed { 1u64 } else { 0 })..name.len() {
+            if name.byte(i) < '0' || name.byte(i) > '9' { fail bad("invalid group name <$name>") }
+        }
+        if signed && name.len() == 1 { fail bad("invalid group name <$name>") }
+    } else if first < 128 && !is_word(first.to_u32()) {
+        fail bad("invalid group name <$name>")
+    }
+    name
+}
+
+/// Numbers of the groups called `name`.
+priv fn Parser.named(p: Parser, name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 1..p.p.names.len() { if p.p.names[i] == name { out.push(i.to_u32()) } }
+    out
+}
+
+priv fn Parser.reference(mut p: Parser, name: str) fails { Error } {
+    let c = name.byte(0)
+    if (c >= '0' && c <= '9') || c == '-' || c == '+' {
+        let n = p.relative(name, "invalid backref number/name")?
+        if n == 0 { fail bad("invalid backref number/name") }
+        p.numbers = [n]
+    } else {
+        p.numbers = p.named(name)
+        if p.numbers.is_empty() { fail bad("undefined name <$name> reference") }
+    }
+}
+
+priv fn Parser.escape_token(mut p: Parser) fails { Error } {
+    let start = p.at
+    let c = p.next_point()
+    p.set_char(c)
+    if c >= 128 { return }
+    match c.to_u8() {
+        'w' | 'W' | 'd' | 'D' | 's' | 'S' => { p.type_token(c.to_u8()) },
+        'b' => { p.anchor(.Word) },
+        'B' => { p.anchor(.NotWord) },
+        'y' => { p.anchor(.Cluster) },
+        'Y' => { p.anchor(.NotCluster) },
+        'A' => { p.anchor(.TextStart) },
+        'Z' => { p.anchor(.TextEndOrNewline) },
+        'z' => { p.anchor(.TextEnd) },
+        'G' => { p.anchor(.SearchStart) },
+        'K' => { p.token = .Keep },
+        'R' => { p.token = .Newline },
+        'N' => { p.token = .NotNewline },
+        'O' => { p.token = .TrueAny },
+        'X' => { p.token = .Cluster },
+        'Q' => { p.token = .Quote },
+        'p' | 'P' => { p.property_token(c == 'P') },
+        'o' | 'x' => { p.coded(c.to_u8())? },
+        'k' => {
+            let q = p.peek()
+            if q == '<' || q == '\'' {
+                p.at += 1
+                let name = p.group_name(if q == '<' { '>' } else { '\'' }, true)?
+                p.reference(name)?
+                p.token = .Backref
+            }
+        },
+        'g' => {
+            let q = p.peek()
+            if q == '<' || q == '\'' {
+                p.at += 1
+                let name = p.group_name(if q == '<' { '>' } else { '\'' }, true)?
+                let first = name.byte(0)
+                p.token = .Call
+                p.value = 0
+                p.name = name.clone()
+                if (first >= '0' && first <= '9') || first == '-' || first == '+' {
+                    p.value = p.relative(name, "undefined group <$name> reference")?
+                    p.name = ""
+                }
+            }
+        },
+        '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+            p.at = start
+            let n: u64 = 0
+            while !p.done() && p.peek() >= '0' && p.peek() <= '9' && n <= 1000 {
+                n = n * 10 + (p.peek() - '0').to_u64()
+                p.at += 1
+            }
+            if n <= 1000 && (n < p.p.names.len() || n <= 9) {
+                p.token = .Backref
+                p.numbers = [n.to_u32()]
+                return
+            }
+            p.at = start
+            if c >= '8' {
+                p.at += 1
+                return
+            }
+            let _ = p.octal(3)
+        },
+        '0' => { let _ = p.octal(2) },
+        _ => {
+            p.at = start
+            let v = p.escaped()?
+            if v != c {
+                p.token = .Point
+                p.value = v
+            }
+        },
+    }
+}
+
+priv fn Parser.octal(mut p: Parser, most: u64) -> u64 {
+    let v = p.digits(8, most)
+    p.token = .Byte
+    // Outside classes Oniguruma keeps the low byte of a larger number.
+    p.value = (v & 255).to_u32()
+    v
+}
+
+priv fn Parser.type_token(mut p: Parser, c: u8) {
+    p.token = .Type
+    p.not = c == 'W' || c == 'D' || c == 'S'
+    p.value = if c == 'w' || c == 'W' { WORD } else if c == 'd' || c == 'D' { DIGIT } else { SPACE }
+}
+
+priv fn Parser.property_token(mut p: Parser, not: bool) {
+    if p.peek() != '{' || p.done() { return }
+    p.at += 1
+    p.token = .Property
+    p.not = not
+    if p.peek() == '^' {
+        p.at += 1
+        p.not = !not
+    }
+}
+
+/// `\xHH`, `\x{H...}` and `\o{O...}`.
+priv fn Parser.coded(mut p: Parser, letter: u8) fails { Error } {
+    let hex = letter == 'x'
+    let base: u32 = if hex { 16 } else { 8 }
+    let start = p.at
+    if p.peek() == '{' && !p.done() {
+        p.at += 1
+        let v = p.digits(base, if hex { 8 } else { 11 })
+        if !p.done() && hex_value(p.peek()) < base { fail bad("too long wide-char value") }
+        if p.at == start + 1 {
+            p.at = start
+            return
+        }
+        if v > 0x7fffffff { fail bad("too big wide-char value") }
+        if p.done() { fail bad("invalid code point value") }
+        if p.peek() == '}' {
+            p.at += 1
+        } else {
+            // More code points follow, separated by spaces.
+            let i = p.at
+            while i < p.d.len() && p.d[i] != '}' {
+                if p.d[i] != ' ' && p.d[i] != '\n' && hex_value(p.d[i]) >= base { fail bad("invalid code point value") }
+                i += 1
+            }
+            if i == p.d.len() || (p.peek() != ' ' && p.peek() != '\n') { fail bad("invalid code point value") }
+            p.sequence = base
+        }
+        p.token = .Point
+        p.value = v.to_u32()
+        return
+    }
+    if hex {
+        p.token = .Byte
+        p.value = p.digits(16, 2).to_u32()
+    }
+}
+
+// Properties
+
+priv const DIGIT: u32 = 4
+priv const SPACE: u32 = 9
+priv const WORD: u32 = 12
+priv const POSIX: [(str, u32); 14] = [
+    ("alnum", 13), ("alpha", 1), ("blank", 2), ("cntrl", 3), ("digit", 4), ("graph", 5), ("lower", 6), ("print", 7), ("punct", 8),
+    ("space", 9), ("upper", 10), ("xdigit", 11), ("ascii", 14), ("word", 12),
+]
+
+/// Whether `c` has property `which`.
+pub fn has_property(which: u32, c: u32) -> bool {
+    let low = STARTS[which.to_u64()].to_u64() / 2
+    let high = STARTS[which.to_u64() + 1].to_u64() / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if c > RANGES[2 * mid + 1] { low = mid + 1 } else { high = mid }
+    }
+    low < STARTS[which.to_u64() + 1].to_u64() / 2 && c >= RANGES[2 * low]
+}
+
+pub fn is_word(c: u32) -> bool {
+    if c < 128 {
+        let b = c.to_u8()
+        return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+    }
+    has_property(WORD, c)
+}
+
+/// Reads a property name after `\p{` and answers its number.
+priv fn Parser.property_name(mut p: Parser) -> u32 fails { Error } {
+    let from = p.at
+    let key = ""
+    loop {
+        if p.done() { fail bad("end pattern with unmatched parenthesis") }
+        let c = p.peek()
+        if c == '}' { break }
+        let shown = std.text.from_utf8_lossy(p.d.view_range(from, p.at))
+        if c == '(' || c == ')' || c == '{' || c == '|' { fail bad("invalid character property name {$shown}") }
+        let cp = p.next_point()
+        if cp < 128 && c != ' ' && c != '-' && c != '_' { key.push(if c >= 'A' && c <= 'Z' { ascii_text(c + 32) } else { ascii_text(c) }) }
+        if cp >= 128 { key.push("?") }
+    }
+    let shown = std.text.from_utf8_lossy(p.d.view_range(from, p.at))
+    p.at += 1
+    for n in NAMES { if n.0 == key { return n.1 } }
+    fail bad("invalid character property name {$shown}")
+}
+
+priv fn ascii_text(c: u8) -> str { std.text.from_utf8_lossy([c]) }
+
+priv fn add_property(mut ranges: Vec<(u32, u32)>, which: u32, not: bool) {
+    let from = STARTS[which.to_u64()].to_u64()
+    let to = STARTS[which.to_u64() + 1].to_u64()
+    let i = from
+    let next: u32 = 0
+    while i < to {
+        if !not {
+            ranges.push((RANGES[i], RANGES[i + 1]))
+        } else if RANGES[i] > next {
+            ranges.push((next, RANGES[i] - 1))
+        }
+        next = RANGES[i + 1] + 1
+        i += 2
+    }
+    if not && next <= 0x7fffffff { ranges.push((next, 0x7fffffff)) }
+}
+
+priv fn normalize(mut ranges: Vec<(u32, u32)>) {
+    ranges.sort_by() { (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<(u32, u32)> = []
+    for r in ranges {
+        let n = out.len()
+        if n > 0 && r.0 <= out[n - 1].1.to_u64().to_u32().wrapping_add(1) && out[n - 1].1 != 4294967295 {
+            if r.1 > out[n - 1].1 { out[n - 1] = (out[n - 1].0, r.1) }
+        } else {
+            out.push(r)
+        }
+    }
+    ranges = out
+}
+
+priv fn in_ranges(ranges: Vec<(u32, u32)>, c: u32) -> bool {
+    let low: u64 = 0
+    let high = ranges.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if c > ranges[mid].1 { low = mid + 1 } else { high = mid }
+    }
+    low < ranges.len() && c >= ranges[low].0
+}
+
+@inline
+pub fn Class.has(k: Class, c: u32) -> bool {
+    if c < 128 { return (k.ascii[(c >> 6).to_u64()] >> (c & 63).to_u64()) & 1 == 1 }
+    in_ranges(k.ranges, c) != k.not
+}
+
+/// The full case folding of `c`, appended to `out`.
+pub fn fold(c: u32, mut out: Vec<u32>) {
+    if c < 128 {
+        out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+        return
+    }
+    let low: u64 = 0
+    let high = FOLDS.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if FOLDS[mid][0] < c { low = mid + 1 } else { high = mid }
+    }
+    if low < FOLDS.len() && FOLDS[low][0] == c {
+        for i in 1u64..4 { if FOLDS[low][i] != 0 { out.push(FOLDS[low][i]) } }
+    } else {
+        out.push(c)
+    }
+}
+
+priv fn sorted_has(d: Vec<u32>, c: u32) -> bool {
+    let low: u64 = 0
+    let high = d.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if d[mid] < c { low = mid + 1 } else { high = mid }
+    }
+    low < d.len() && d[low] == c
+}
+
+/// Registers a class, closing it over case when `ignore_case`.
+priv fn Parser.class_node(mut p: Parser, move ranges: Vec<(u32, u32)>, not: bool, ignore_case: bool) -> u32 {
+    normalize(mut ranges)
+    let folded: Vec<Vec<u32>> = []
+    if ignore_case {
+        // Every character that folds to the same one joins when any of them is present.
+        let targets: Vec<u32> = []
+        for f in FOLDS {
+            if f[2] != 0 {
+                if !not && in_ranges(ranges, f[0]) { folded.push(if f[3] != 0 { [f[1], f[2], f[3]] } else { [f[1], f[2]] }) }
+            } else if in_ranges(ranges, f[0]) || in_ranges(ranges, f[1]) {
+                targets.push(f[1])
+            }
+        }
+        targets.sort()
+        for f in FOLDS {
+            if f[2] == 0 && sorted_has(targets, f[1]) { ranges.push((f[0], f[0])) }
+        }
+        for c in targets { ranges.push((c, c)) }
+        normalize(mut ranges)
+    }
+    let ascii: [u64; 2] = [0, 0]
+    for c in 0u64..128 {
+        if in_ranges(ranges, c.to_u32()) != not { ascii[c >> 6] = ascii[c >> 6] | (1u64 << (c & 63)) }
+    }
+    p.p.classes.push(Class { ranges, not, folded, ascii })
+    let id = (p.p.classes.len() - 1).to_u32()
+    p.node(.Class, id, 0, 0)
+}
+
+// Tree
+
+priv fn Parser.node(mut p: Parser, shape: Shape, a: u32, b: u32, c: u32) -> u32 {
+    p.p.nodes.push(Node { shape, a, b, c, d: 0, ignore_case: p.o.ignore_case })
+    (p.p.nodes.len() - 1).to_u32()
+}
+
+priv fn Parser.parent(mut p: Parser, shape: Shape, kids: Vec<u32>) -> u32 {
+    let at = p.p.kids.len().to_u32()
+    for k in kids { p.p.kids.push(k) }
+    p.node(shape, at, kids.len().to_u32(), 0)
+}
+
+priv fn Parser.text_node(mut p: Parser, points: Vec<u32>) -> u32 {
+    let at = p.p.points.len().to_u32()
+    for c in points { p.p.points.push(c) }
+    p.node(.Text, at, points.len().to_u32(), 0)
+}
+
+/// Alternatives up to a closing parenthesis or the end. Options set inside end with them.
+priv fn Parser.choices(mut p: Parser) -> u32 fails { Error } {
+    p.nesting += 1
+    if p.nesting > MAX_NESTING { fail bad("parse depth limit over") }
+    let options = p.o
+    let all: Vec<u32> = [p.sequence_of()?]
+    while p.token == .Bar {
+        p.advance()?
+        all.push(p.sequence_of()?)
+    }
+    p.o = options
+    p.nesting -= 1
+    if all.len() == 1 { all[0] } else { p.parent(.Choice, all) }
+}
+
+priv fn Parser.sequence_of(mut p: Parser) -> u32 fails { Error } {
+    let all: Vec<u32> = []
+    while p.token != .End && p.token != .Bar && p.token != .Close { p.item(mut all)? }
+    if all.is_empty() { return p.node(.Empty, 0, 0, 0) }
+    if all.len() == 1 { all[0] } else { p.parent(.List, all) }
+}
+
+/// Whether nothing under `n` can be repeated.
+priv fn Parser.unrepeatable(p: Parser, n: u32) -> bool {
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .Assert | .Ahead | .NotAhead | .Behind | .NotBehind | .Keep => true,
+        .Choice => {
+            for i in node.a..node.a + node.b { if p.unrepeatable(p.p.kids[i.to_u64()]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Parses one element and the quantifiers after it.
+priv fn Parser.item(mut p: Parser, mut all: Vec<u32>) fails { Error } {
+    let node: u32 = 0
+    let leading = p.leading
+    p.leading = false
+    match p.token {
+        .Open => {
+            p.nesting += 1
+            if p.nesting > MAX_NESTING { fail bad("parse depth limit over") }
+            let group = p.group(leading)?
+            p.nesting -= 1
+            let .Some(g) = group else {
+                // Only options, which hold for the rest of the group.
+                p.advance()?
+                if p.token == .End || p.token == .Bar || p.token == .Close { all.push(p.node(.Empty, 0, 0, 0)) }
+                return
+            }
+            node = g
+        },
+        .Char => { node = p.text_node([p.value]) },
+        .Point => { node = if p.value > 0x10ffff || (p.value >= 0xd800 && p.value <= 0xdfff) { p.node(.Never, 0, 0, 0) } else { p.text_node([p.value]) } },
+        .Byte => {
+            let cp = p.bytes()?
+            node = if cp == INFINITE { p.node(.Never, 0, 0, 0) } else { p.text_node([cp]) }
+            p.quantifiers(node, mut all)?
+            return
+        },
+        .Quote => {
+            let points: Vec<u32> = []
+            while !p.done() && !(p.peek() == '\\' && p.at + 1 < p.d.len() && p.d[p.at + 1] == 'E') { points.push(p.next_point()) }
+            if !p.done() { p.at += 2 }
+            node = p.text_node(points)
+        },
+        .AnyChar => { node = p.node(.Any, if p.o.dot_all { 1 } else { 0 }, 0, 0) },
+        .NotNewline => { node = p.node(.Any, 0, 0, 0) },
+        .TrueAny => { node = p.node(.Any, 1, 0, 0) },
+        .Type => {
+            let ranges: Vec<(u32, u32)> = []
+            add_property(mut ranges, p.value, false)
+            node = p.class_node(move ranges, p.not, false)
+            if p.value == WORD { p.p.nodes[node.to_u64()].d = 1 }
+        },
+        .Property => {
+            let not = p.not
+            let which = p.property_name()?
+            let ranges: Vec<(u32, u32)> = []
+            add_property(mut ranges, which, false)
+            node = p.class_node(move ranges, not, false)
+        },
+        .OpenClass => { node = p.class()? },
+        .Backref => {
+            let numbers = p.numbers.clone()
+            node = p.parent(.Backref, numbers)
+        },
+        .Call => {
+            p.p.calls.push(p.name.clone())
+            let name = (p.p.calls.len() - 1).to_u32()
+            node = p.node(.Call, p.value, name, 0)
+        },
+        .Anchor => { node = p.node(.Assert, p.value, 0, 0) },
+        .Repeat | .Interval => { fail bad("target of repeat operator is not specified") },
+        .Keep => { node = p.node(.Keep, 0, 0, 0) },
+        .Newline => { node = p.node(.Newline, 0, 0, 0) },
+        .Cluster => { node = p.node(.Cluster, 0, 0, 0) },
+        .End | .Close | .Bar => {},
+    }
+    p.advance()?
+    p.quantifiers(node, mut all)?
+}
+
+/// Applies the quantifiers at the current token to `node` and adds the result.
+priv fn Parser.quantifiers(mut p: Parser, node: u32, mut all: Vec<u32>) fails { Error } {
+    let n = node
+    while p.token == .Repeat || p.token == .Interval {
+        if p.unrepeatable(n) { fail bad("target of repeat operator is invalid") }
+        if p.least == 1 && p.most == 1 {
+            // `x{1}` is `x`, even when lazy or possessive.
+            p.advance()?
+            continue
+        }
+        let lazy: u32 = if p.lazy { 1 } else { 0 }
+        let possessive = p.possessive
+        let inner = p.p.nodes[n.to_u64()]
+        // `x+*` and its like are one repeat.
+        if inner.shape == .Repeat && inner.d == 0 && lazy == 0 && plain_repeat(inner.b, inner.c) && plain_repeat(p.least, p.most) {
+            p.p.nodes[n.to_u64()].b = std.num.min(inner.b, p.least)
+            p.p.nodes[n.to_u64()].c = std.num.max(inner.c, p.most)
+        } else {
+            n = p.node(.Repeat, n, p.least, p.most)
+        }
+        p.p.nodes[n.to_u64()].d = lazy
+        if possessive { n = p.node(.Atomic, n, 0, 0) }
+        p.advance()?
+    }
+    all.push(n)
+}
+
+/// Whether the limits are those of `?`, `*` or `+`.
+priv fn plain_repeat(least: u32, most: u32) -> bool { (least == 0 && most == 1) || (least <= 1 && most == INFINITE) }
+
+/// Joins `\xHH` bytes into one character, leaving the next token current.
+priv fn Parser.bytes(mut p: Parser) -> u32 fails { Error } {
+    let first = p.value
+    if first >= 0x80 && first < 0xc0 { fail bad("invalid code point value") }
+    let size: u64 = if first < 0xc0 || first > 0xf4 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    let raw: Vec<u8> = [first.to_u8()]
+    p.advance()?
+    while raw.len() < size {
+        if p.token != .Byte { fail bad("too short multibyte code string") }
+        raw.push(p.value.to_u8())
+        p.advance()?
+    }
+    byte_point(raw)?
+}
+
+/// The character `raw` encodes, or [[INFINITE]] for a lone byte that valid text never holds.
+priv fn byte_point(raw: Vec<u8>) -> u32 fails { Error } {
+    if raw.len() == 1 { return if raw[0] < 128 { raw[0].to_u32() } else { INFINITE } }
+    let ok = try { std.bytes.validate_utf8(raw)?; true } catch { std.Malformed { .. } => false }
+    if !ok { fail bad("invalid code point value") }
+    decode(raw, 0).0
+}
+
+/// Parses after `(`. `.None` means the group only set options.
+priv fn Parser.group(mut p: Parser, leading: bool) -> Option<u32> fails { Error } {
+    if p.done() { fail bad("end pattern with unmatched parenthesis") }
+    if p.peek() == '*' { return .Some(p.callout()?) }
+    if p.peek() != '?' {
+        let number = p.new_group("")
+        let body = p.body()?
+        p.p.groups[number.to_u64()] = body
+        return .Some(p.node(.Group, body, number, 0))
+    }
+    p.at += 1
+    if p.done() { fail bad("end pattern in group") }
+    let c = p.peek()
+    p.at += 1
+    if c == ':' {
+        let body = p.body()?
+        return .Some(if leading { p.parent(.List, [body]) } else { body })
+    }
+    if c == '=' || c == '!' || c == '>' {
+        let body = p.body()?
+        return .Some(p.node(if c == '=' { .Ahead } else if c == '!' { .NotAhead } else { .Atomic }, body, 0, 0))
+    }
+    if c == '~' {
+        if p.peek() == '|' { fail bad("absent functions with a bar are not supported by jqb") }
+        let body = p.body()?
+        return .Some(p.node(.Absent, body, 0, 0))
+    }
+    if c == '{' { return .Some(p.contents_callout()?) }
+    if c == '(' { return .Some(p.conditional()?) }
+    if c == '<' || c == '\'' {
+        if c == '<' {
+            if p.done() { fail bad("end pattern with unmatched parenthesis") }
+            if p.peek() == '=' || p.peek() == '!' {
+                let not = p.peek() == '!'
+                p.at += 1
+                let body = p.body()?
+                return .Some(p.node(if not { .NotBehind } else { .Behind }, body, 0, 0))
+            }
+        }
+        let name = p.group_name(if c == '<' { '>' } else { '\'' }, false)?
+        let number = p.new_group(name)
+        let body = p.body()?
+        p.p.groups[number.to_u64()] = body
+        return .Some(p.node(.Group, body, number, 0))
+    }
+    p.at -= 1
+    let o = p.o
+    let on = true
+    loop {
+        if p.done() { fail bad("end pattern in group") }
+        let f = p.peek()
+        p.at += 1
+        if f == ')' {
+            p.o = o
+            return .None
+        }
+        if f == ':' { break }
+        if f == '-' { on = false }
+        else if f == 'x' { o.extended = on }
+        else if f == 'i' { o.ignore_case = on }
+        else if f == 's' { o.dot_all = on }
+        else if f == 'm' { o.single_line = !on }
+        else { fail bad("undefined group option") }
+    }
+    let outer = p.o
+    p.o = o
+    p.advance()?
+    let body = p.choices()?
+    p.o = outer
+    if p.token != .Close { fail bad("end pattern with unmatched parenthesis") }
+    // A list of one stands for the node Oniguruma keeps around such a group.
+    .Some(p.parent(.List, [body]))
+}
+
+priv fn Parser.new_group(mut p: Parser, name: str) -> u32 {
+    p.p.names.push(name.clone())
+    p.p.groups.push(0)
+    (p.p.names.len() - 1).to_u32()
+}
+
+/// Alternatives and their closing parenthesis, which stays the current token.
+priv fn Parser.body(mut p: Parser) -> u32 fails { Error } {
+    p.advance()?
+    let n = p.choices()?
+    if p.token != .Close { fail bad("end pattern with unmatched parenthesis") }
+    n
+}
+
+/// `(*FAIL)` and `(*MISMATCH)`. The counting callouts have no use without a caller.
+priv fn Parser.callout(mut p: Parser) -> u32 fails { Error } {
+    let from = p.at + 1
+    while !p.done() && p.peek() != ')' { p.at += 1 }
+    if p.done() { fail bad("end pattern in group") }
+    let name = std.text.from_utf8_lossy(p.d.view_range(from, p.at))
+    p.at += 1
+    if name == "FAIL" || name == "MISMATCH" { return p.node(.Never, 1, 0, 0) }
+    fail bad("undefined callout name")
+}
+
+/// `(?{...})`, which does nothing without a caller.
+priv fn Parser.contents_callout(mut p: Parser) -> u32 fails { Error } {
+    while !p.done() && p.peek() != '}' { p.at += 1 }
+    while !p.done() && p.peek() != ')' { p.at += 1 }
+    if p.done() { fail bad("invalid callout pattern") }
+    p.at += 1
+    p.node(.Empty, 0, 0, 0)
+}
+
+/// `(?(condition)then|else)` after its second parenthesis.
+priv fn Parser.conditional(mut p: Parser) -> u32 fails { Error } {
+    if p.done() { fail bad("end pattern in group") }
+    let c = p.peek()
+    let condition: u32 = 0
+    let checker = false
+    if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '<' || c == '\'' {
+        let quoted = c == '<' || c == '\''
+        if quoted { p.at += 1 }
+        let name = p.group_name(if !quoted { ')' } else if c == '<' { '>' } else { '\'' }, true)?
+        p.reference(name)?
+        let numbers = p.numbers.clone()
+        condition = p.parent(.HasGroup, numbers)
+        checker = true
+        if quoted {
+            if p.done() || p.peek() != ')' { fail bad("end pattern in group") }
+            p.at += 1
+        }
+    } else {
+        condition = p.body()?
+    }
+    if p.done() { fail bad("end pattern in group") }
+    if p.peek() == ')' {
+        if !checker { fail bad("invalid if-else syntax") }
+        p.at += 1
+        return condition
+    }
+    p.advance()?
+    p.leading = true
+    let body = p.choices()?
+    p.leading = false
+    if p.token != .Close { fail bad("end pattern with unmatched parenthesis") }
+    let node = p.p.nodes[body.to_u64()]
+    let nothing = p.node(.Empty, 0, 0, 0)
+    if node.shape != .Choice { return p.node(.Conditional, condition, body, nothing) }
+    let first = p.p.kids[node.a.to_u64()]
+    let rest: Vec<u32> = []
+    for i in node.a + 1..node.a + node.b { rest.push(p.p.kids[i.to_u64()]) }
+    let otherwise = if rest.len() == 1 { rest[0] } else { p.parent(.Choice, rest) }
+    p.node(.Conditional, condition, first, otherwise)
+}
+
+// Classes
+
+/// Reads the next token inside a class into `token` and `value`; `.Close` ends it, `.Bar` is a dash.
+priv fn Parser.class_token(mut p: Parser) fails { Error } {
+    if p.sequence != 0 {
+        p.advance()?
+        if p.token == .Point { return }
+    }
+    if p.done() {
+        p.token = .End
+        return
+    }
+    let c = p.next_point()
+    p.set_char(c)
+    if c == ']' { p.token = .Close }
+    if c == '-' { p.token = .Bar }
+    if c == '[' && p.peek() == ':' && p.posix_ahead() { p.token = .OpenClass }
+    if c != '\\' { return }
+    if p.done() { fail bad("end pattern at escape") }
+    let start = p.at
+    let e = p.next_point()
+    p.set_char(e)
+    if e >= 128 { return }
+    match e.to_u8() {
+        'w' | 'W' | 'd' | 'D' | 's' | 'S' => { p.type_token(e.to_u8()) },
+        'p' | 'P' => { p.property_token(e == 'P') },
+        'o' | 'x' => { p.coded(e.to_u8())? },
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            p.at = start
+            if p.octal(3) >= 256 { fail bad("too big number") }
+        },
+        _ => {
+            p.at = start
+            let v = p.escaped()?
+            p.value = v
+        },
+    }
+}
+
+/// Whether `[:` starts a bracket like `[:name:]`: letters, then `:]`.
+priv fn Parser.posix_ahead(p: Parser) -> bool {
+    let i = p.at + 1
+    if i < p.d.len() && p.d[i] == '^' { i += 1 }
+    while i < p.d.len() && p.d[i] != ':' && p.d[i] != ']' { i += 1 }
+    i + 1 < p.d.len() && p.d[i] == ':' && p.d[i + 1] == ']'
+}
+
+@derive(Copy, Eq)
+priv enum State { Start, Value, Range, Complete, Type }
+
+priv fn Parser.class(mut p: Parser) -> u32 fails { Error } {
+    let ranges: Vec<(u32, u32)> = []
+    let ignore_case = p.o.ignore_case
+    p.class_token()?
+    let not = false
+    if p.token == .Char && p.value == '^' && p.d[p.at - 1] == '^' && p.d[p.at - 2] != '\\' {
+        not = true
+        p.class_token()?
+    }
+    if p.token == .Close {
+        // `[]...]` holds a bracket when another one closes it.
+        if std.bytes.find_byte(p.d, p.at, p.d.len(), ']') == p.d.len() { fail bad("empty char-class") }
+        p.token = .Char
+    }
+    let state: State = .Start
+    let last: u32 = 0
+    let fetched = false
+    while p.token != .Close {
+        fetched = false
+        let add_dash = false
+        match p.token {
+            .End => { fail bad("premature end of char-class") },
+            .Char | .Point | .Byte => {
+                let v = p.value
+                if p.token == .Byte && v >= 0xc0 && v <= 0xf4 {
+                    let raw: Vec<u8> = [v.to_u8()]
+                    let size: u64 = if v < 0xe0 { 2 } else if v < 0xf0 { 3 } else { 4 }
+                    while raw.len() < size {
+                        p.class_token()?
+                        if p.token != .Byte { fail bad("too short multibyte code string") }
+                        raw.push(p.value.to_u8())
+                    }
+                    v = byte_point(raw)?
+                }
+                class_value(mut ranges, mut state, mut last, v)?
+            },
+            .Type | .Property => {
+                let member_not = p.not
+                let which = if p.token == .Type { p.value } else { p.property_name()? }
+                if state == .Range { fail bad("char-class value at end of range") }
+                if state == .Value { ranges.push((last, last)) }
+                add_property(mut ranges, which, member_not)
+                state = .Type
+            },
+            .OpenClass => {
+                p.at += 1
+                let member_not = p.peek() == '^'
+                if member_not { p.at += 1 }
+                let from = p.at
+                while p.peek() != ':' { p.at += 1 }
+                let name = std.text.from_utf8_lossy(p.d.view_range(from, p.at))
+                p.at += 2
+                let which = INFINITE
+                for x in POSIX { if x.0 == name { which = x.1 } }
+                if which == INFINITE { fail bad("invalid POSIX bracket type") }
+                if state == .Range { fail bad("char-class value at end of range") }
+                if state == .Value { ranges.push((last, last)) }
+                add_property(mut ranges, which, member_not)
+                state = .Type
+            },
+            .Bar => {
+                if state == .Range {
+                    class_value(mut ranges, mut state, mut last, '-')?
+                } else {
+                    p.class_token()?
+                    fetched = true
+                    if state == .Value && p.token != .Close { state = .Range } else { add_dash = true }
+                }
+            },
+            _ => { class_value(mut ranges, mut state, mut last, p.value)? },
+        }
+        if add_dash { class_value(mut ranges, mut state, mut last, '-')? }
+        if !fetched { p.class_token()? }
+    }
+    if state == .Value { ranges.push((last, last)) }
+    if state == .Range { ranges.push((last, last)) }
+    p.class_node(move ranges, not, ignore_case)
+}
+
+priv fn class_value(mut ranges: Vec<(u32, u32)>, mut state: State, mut last: u32, v: u32) fails { Error } {
+    if state == .Range {
+        if last > v { fail bad("empty range in char class") }
+        ranges.push((last, v))
+        state = .Complete
+        return
+    }
+    if state == .Value { ranges.push((last, last)) }
+    last = v
+    state = .Value
+}
+
+// Checks that need the whole pattern
+
+priv fn Parser.finish(mut p: Parser) fails { Error } {
+    let groups = p.p.names.len().to_u32()
+    for i in 0..p.p.nodes.len() {
+        let n = p.p.nodes[i]
+        if n.shape == .Backref || n.shape == .HasGroup {
+            for k in n.a..n.a + n.b { if p.p.kids[k.to_u64()] >= groups { fail bad("invalid backref number/name") } }
+        }
+        if n.shape == .Call {
+            let name = p.p.calls[n.b.to_u64()].clone()
+            if !name.is_empty() {
+                let found = p.named(name)
+                if found.is_empty() { fail bad("undefined name <$name> reference") }
+                if found.len() > 1 { fail bad("multiplex definition name <$name> call") }
+                p.p.nodes[i].a = found[0]
+            } else if n.a >= groups {
+                fail bad("undefined group <${n.a}> reference")
+            }
+        }
+    }
+    p.check_recursion()?
+    // Outer look-behinds are checked first, before inner ones are simplified.
+    for i in 0..p.p.nodes.len() {
+        let n = p.p.nodes[i]
+        if (n.shape == .Behind || n.shape == .NotBehind) && !p.allowed_behind(n.a, n.shape == .NotBehind) { fail bad("invalid pattern in look-behind") }
+    }
+    for i in 0..p.p.nodes.len() {
+        let n = p.p.nodes[i]
+        if n.shape == .Behind || n.shape == .NotBehind { p.check_behind(i.to_u32())? }
+    }
+}
+
+/// Refuses groups that always call themselves again.
+priv fn Parser.check_recursion(p: Parser) fails { Error } {
+    if p.p.calls.is_empty() { return }
+    for g in 0..p.p.groups.len() {
+        let seen: Vec<u32> = [g.to_u32()]
+        if p.always_calls(p.p.groups[g], mut seen, g.to_u32()) { fail bad("never ending recursion") }
+        let open: Vec<u32> = []
+        if p.calls_first(p.p.groups[g], mut open, g.to_u32()).0 { fail bad("never ending recursion") }
+    }
+}
+
+/// Whether `n` can call `target` before consuming anything, and whether it can match nothing.
+priv fn Parser.calls_first(p: Parser, n: u32, mut open: Vec<u32>, target: u32) -> (bool, bool) {
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .Text => (false, node.b == 0),
+        .Any | .Class | .Never | .Newline | .Cluster => (false, false),
+        .List => {
+            for i in node.a..node.a + node.b {
+                let r = p.calls_first(p.p.kids[i.to_u64()], mut open, target)
+                if r.0 || !r.1 { return r }
+            }
+            (false, true)
+        },
+        .Choice => {
+            let empty = false
+            for i in node.a..node.a + node.b {
+                let r = p.calls_first(p.p.kids[i.to_u64()], mut open, target)
+                if r.0 { return r }
+                if r.1 { empty = true }
+            }
+            (false, empty)
+        },
+        .Repeat => {
+            let r = p.calls_first(node.a, mut open, target)
+            (r.0, r.1 || node.b == 0)
+        },
+        .Group | .Atomic => p.calls_first(node.a, mut open, target),
+        .Conditional => {
+            let x = p.calls_first(node.b, mut open, target)
+            let y = p.calls_first(node.c, mut open, target)
+            (x.0 || y.0, x.1 || y.1)
+        },
+        .Call => {
+            if node.a == target { return (true, false) }
+            if open.contains(node.a) { return (false, false) }
+            open.push(node.a)
+            let r = p.calls_first(p.p.groups[node.a.to_u64()], mut open, target)
+            open.truncate(open.len() - 1)
+            r
+        },
+        _ => (false, true),
+    }
+}
+
+/// Whether every match of `n` must call group `target`.
+priv fn Parser.always_calls(p: Parser, n: u32, mut seen: Vec<u32>, target: u32) -> bool {
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .List => {
+            for i in node.a..node.a + node.b { if p.always_calls(p.p.kids[i.to_u64()], mut seen, target) { return true } }
+            false
+        },
+        .Choice => {
+            for i in node.a..node.a + node.b { if !p.always_calls(p.p.kids[i.to_u64()], mut seen, target) { return false } }
+            true
+        },
+        .Repeat => node.b > 0 && p.always_calls(node.a, mut seen, target),
+        .Group | .Atomic | .Ahead | .Behind => p.always_calls(node.a, mut seen, target),
+        .Conditional => p.always_calls(node.a, mut seen, target) || (p.always_calls(node.b, mut seen, target) && p.always_calls(node.c, mut seen, target)),
+        .Call => {
+            if node.a == target { return true }
+            if seen.contains(node.a) { return false }
+            seen.push(node.a)
+            p.always_calls(p.p.groups[node.a.to_u64()], mut seen, target)
+        },
+        _ => false,
+    }
+}
+
+/// Requires a look-behind body of one fixed size, after trimming what repeats at its start.
+priv fn Parser.check_behind(mut p: Parser, at: u32) fails { Error } {
+    let n = p.p.nodes[at.to_u64()]
+    let not = n.shape == .NotBehind
+    // Oniguruma returns a bare 1 when every item of a sequence is trimmed away.
+    if p.trim_behind(n.a) { fail bad("undefined error code") }
+    let known: Vec<Measured> = []
+    let size = p.size_of(n.a, mut known)
+    if size.least > MAX_BEHIND || (size.most > MAX_BEHIND && size.most != UNBOUNDED) { fail bad("invalid pattern in look-behind") }
+    if size.least == 0 && size.sure && !p.needed_behind(n.a) {
+        p.p.nodes[at.to_u64()].shape = if not { .Never } else { .Empty }
+        p.p.nodes[at.to_u64()].a = 1
+        return
+    }
+    if size.least != size.most { fail bad("invalid pattern in look-behind") }
+    p.p.nodes[at.to_u64()].b = size.least.to_u32()
+}
+
+priv fn Parser.allowed_behind(p: Parser, n: u32, not: bool) -> bool {
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .Ahead | .NotAhead | .Absent => false,
+        .Assert => anchor_of(node.a) != .TextEnd && anchor_of(node.a) != .TextEndOrNewline,
+        .NotBehind => not && p.allowed_behind(node.a, not),
+        .Group => !not && p.allowed_behind(node.a, not),
+        .Behind | .Atomic | .Repeat => p.allowed_behind(node.a, not),
+        .Conditional => p.allowed_behind(node.a, not) && p.allowed_behind(node.b, not) && p.allowed_behind(node.c, not),
+        .List | .Choice => {
+            for i in node.a..node.a + node.b { if !p.allowed_behind(p.p.kids[i.to_u64()], not) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// Whether something outside a look-behind can see what `n` does inside it.
+priv fn Parser.needed_behind(p: Parser, n: u32) -> bool {
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .Keep => true,
+        .Group => {
+            for other in p.p.nodes {
+                if other.shape == .Call && other.a == node.b { return true }
+                if other.shape == .Backref || other.shape == .HasGroup {
+                    for i in other.a..other.a + other.b { if p.p.kids[i.to_u64()] == node.b { return true } }
+                }
+            }
+            p.needed_behind(node.a)
+        },
+        .Atomic | .Repeat | .Behind | .NotBehind => p.needed_behind(node.a),
+        .Conditional => p.needed_behind(node.a) || p.needed_behind(node.b) || p.needed_behind(node.c),
+        .List | .Choice => {
+            for i in node.a..node.a + node.b { if p.needed_behind(p.p.kids[i.to_u64()]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Whether `target` is `n` or lies under it.
+priv fn Parser.holds_node(p: Parser, n: u32, target: u32) -> bool {
+    if n == target { return true }
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .List | .Choice => {
+            for i in node.a..node.a + node.b { if p.holds_node(p.p.kids[i.to_u64()], target) { return true } }
+            false
+        },
+        .Group | .Atomic | .Repeat | .Ahead | .NotAhead | .Behind | .NotBehind | .Absent => p.holds_node(node.a, target),
+        .Conditional => p.holds_node(node.a, target) || p.holds_node(node.b, target) || p.holds_node(node.c, target),
+        _ => false,
+    }
+}
+
+/// The text or class that `n` must start with, if there is one.
+priv fn Parser.head(p: Parser, n: u32) -> Option<u32> {
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .Text => if node.b > 0 { .Some(n) } else { .None },
+        .Class => if p.p.classes[node.a.to_u64()].folded.is_empty() { .Some(n) } else { .None },
+        .List => p.head(p.p.kids[node.a.to_u64()]),
+        .Repeat => if node.b > 0 { p.head(node.a) } else { .None },
+        .Group | .Atomic | .Ahead => p.head(node.a),
+        _ => .None,
+    }
+}
+
+/// Members of a text's first character or of a class: the ASCII ones, and whether those are all.
+priv fn Parser.members(p: Parser, n: u32) -> ([u64; 2], bool) {
+    let node = p.p.nodes[n.to_u64()]
+    if node.shape == .Class {
+        let k = p.p.classes[node.a.to_u64()]
+        return (k.ascii, !k.not && (k.ranges.is_empty() || k.ranges[k.ranges.len() - 1].1 < 128))
+    }
+    let c = p.p.points[node.a.to_u64()]
+    let bits: [u64; 2] = [0, 0]
+    if c >= 128 { return (bits, false) }
+    bits[(c >> 6).to_u64()] = 1u64 << (c & 63).to_u64()
+    let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    if node.ignore_case && letter {
+        bits[1] = bits[1] | (1u64 << ((c ^ 32) & 63).to_u64())
+        // The long s and the Kelvin sign fold to ASCII letters.
+        if c | 32 == 's' || c | 32 == 'k' { return (bits, false) }
+    }
+    (bits, true)
+}
+
+/// Whether Oniguruma can tell that nothing `a` starts with can start `b`.
+priv fn Parser.exclusive(p: Parser, a: u32, b: u32) -> bool {
+    let x = p.p.nodes[a.to_u64()]
+    let y = p.p.nodes[b.to_u64()]
+    let plain_x = x.shape == .Text && !x.ignore_case
+    let plain_y = y.shape == .Text && !y.ignore_case
+    if plain_x && plain_y { return p.p.points[x.a.to_u64()] != p.p.points[y.a.to_u64()] }
+    if plain_x && y.shape == .Class { return !p.p.classes[y.a.to_u64()].has(p.p.points[x.a.to_u64()]) }
+    if plain_y && x.shape == .Class { return !p.p.classes[x.a.to_u64()].has(p.p.points[y.a.to_u64()]) }
+    // `\w` and `\W` are known to be opposites.
+    if x.shape == .Class && y.shape == .Class && x.d == 1 && y.d == 1 && p.p.classes[x.a.to_u64()].not != p.p.classes[y.a.to_u64()].not { return true }
+    let (bits_x, all_x) = p.members(a)
+    let (bits_y, all_y) = p.members(b)
+    (all_x || all_y) && bits_x[0] & bits_y[0] == 0 && bits_x[1] & bits_y[1] == 0
+}
+
+/// Whether a sequence is only text, which Oniguruma keeps as one string.
+priv fn Parser.plain_text(p: Parser, n: Node) -> bool {
+    if n.shape != .List || n.b < 2 { return false }
+    for i in n.a..n.a + n.b {
+        let kid = p.p.nodes[p.p.kids[i.to_u64()].to_u64()]
+        if kid.shape != .Text || kid.ignore_case { return false }
+    }
+    true
+}
+
+/// Whether Oniguruma makes the repeat `n` possessive because of what follows it.
+priv fn Parser.turns_possessive(p: Parser, n: u32, next: u32) -> bool {
+    let node = p.p.nodes[n.to_u64()]
+    if node.shape != .Repeat || node.d == 1 || node.c != INFINITE || node.b > 1 { return false }
+    let body = p.p.nodes[node.a.to_u64()].shape
+    if body != .Text && body != .Class && !p.plain_text(p.p.nodes[node.a.to_u64()]) { return false }
+    if p.head(node.a) is .Some(x) { if p.head(next) is .Some(y) { return p.exclusive(x, y) } }
+    false
+}
+
+/// Lowers the most count of a simple repeat to its least. Answers whether nothing is left of it.
+priv fn Parser.trim_repeat(mut p: Parser, n: u32) -> bool {
+    let node = p.p.nodes[n.to_u64()]
+    if node.shape != .Repeat { return false }
+    let body = p.p.nodes[node.a.to_u64()]
+    let simple = match body.shape {
+        .Text | .Any | .Never | .Backref => true,
+        .Class => p.p.classes[body.a.to_u64()].folded.is_empty(),
+        .List => p.plain_text(body),
+        _ => false,
+    }
+    if !simple { return false }
+    p.p.nodes[n.to_u64()].c = node.b
+    node.b == 0
+}
+
+/// A repeat at the start of a look-behind matches wherever its least count does.
+/// Answers whether a whole sequence went away.
+priv fn Parser.trim_behind(mut p: Parser, n: u32) -> bool {
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .Repeat => {
+            let _ = p.trim_repeat(n)
+            false
+        },
+        .List => {
+            if node.b == 1 { return false }
+            for i in node.a..node.a + node.b {
+                let kid = p.p.kids[i.to_u64()]
+                if i + 1 < node.a + node.b && p.turns_possessive(kid, p.p.kids[i.to_u64() + 1]) { return false }
+                if !p.trim_repeat(kid) { return false }
+            }
+            true
+        },
+        .Choice => {
+            for i in node.a..node.a + node.b { if p.trim_behind(p.p.kids[i.to_u64()]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv const UNBOUNDED: u64 = 1 << 40
+priv const MAX_BEHIND: u64 = 65535
+
+/// How many characters a node matches. `sure` tells that `least` depends on no group or anchor.
+@derive(Copy, Eq)
+priv struct Size {
+    priv least: u64,
+    priv most: u64,
+    priv sure: bool,
+}
+
+@derive(Copy)
+priv struct Measured {
+    priv group: u32,
+    priv size: Size,
+}
+
+priv fn exact(n: u64) -> Size { Size { least: n, most: n, sure: true } }
+
+priv fn Size.then(a: Size, b: Size) -> Size {
+    Size { least: std.num.min(a.least + b.least, UNBOUNDED), most: std.num.min(a.most + b.most, UNBOUNDED), sure: a.sure && b.sure }
+}
+
+priv fn Size.or(a: Size, b: Size) -> Size {
+    let sure = if b.least < a.least { b.sure } else if a.least == b.least { a.sure || b.sure } else { a.sure }
+    Size { least: std.num.min(a.least, b.least), most: std.num.max(a.most, b.most), sure }
+}
+
+/// The size of group `g`, or no limits when it is asked for from inside itself.
+priv fn Parser.group_size(p: Parser, g: u32, mut known: Vec<Measured>) -> Size {
+    for k in known { if k.group == g { return k.size } }
+    let at = known.len()
+    known.push(Measured { group: g, size: Size { least: 0, most: UNBOUNDED, sure: false } })
+    let s = p.size_of(p.p.groups[g.to_u64()], mut known)
+    s.sure = false
+    known[at].size = s
+    s
+}
+
+priv fn Parser.size_of(p: Parser, n: u32, mut known: Vec<Measured>) -> Size {
+    let unknown = Size { least: 0, most: UNBOUNDED, sure: false }
+    let node = p.p.nodes[n.to_u64()]
+    match node.shape {
+        .Text => exact(node.b.to_u64()),
+        .Any => exact(1),
+        .Never => exact(if node.a == 1 { 0 } else { 1 }),
+        .Class => {
+            let s = exact(1)
+            for f in p.p.classes[node.a.to_u64()].folded { s.most = std.num.max(s.most, f.len()) }
+            s
+        },
+        .Empty | .Keep => exact(0),
+        .List => {
+            let s = exact(0)
+            for i in node.a..node.a + node.b { s = s.then(p.size_of(p.p.kids[i.to_u64()], mut known)) }
+            s
+        },
+        .Choice => {
+            let s = p.size_of(p.p.kids[node.a.to_u64()], mut known)
+            for i in node.a + 1..node.a + node.b { s = s.or(p.size_of(p.p.kids[i.to_u64()], mut known)) }
+            s
+        },
+        .Repeat => {
+            if node.c == 0 { return exact(0) }
+            let s = p.size_of(node.a, mut known)
+            s.least = std.num.min(s.least * node.b.to_u64(), UNBOUNDED)
+            s.most = if node.c == INFINITE { UNBOUNDED } else { std.num.min(s.most * node.c.to_u64(), UNBOUNDED) }
+            s
+        },
+        .Group => p.group_size(node.b, mut known),
+        .Atomic => p.size_of(node.a, mut known),
+        .Call => p.group_size(node.a, mut known),
+        .Backref => {
+            // A reference from inside its own group never matches, and counts as nothing.
+            for i in node.a..node.a + node.b {
+                if p.holds_node(p.p.groups[p.p.kids[i.to_u64()].to_u64()], n) { return Size { least: 0, most: 0, sure: false } }
+            }
+            let s = p.group_size(p.p.kids[node.a.to_u64()], mut known)
+            for i in node.a + 1..node.a + node.b { s = s.or(p.group_size(p.p.kids[i.to_u64()], mut known)) }
+            s
+        },
+        .Cluster | .Absent => unknown,
+        .Newline => Size { least: 1, most: 2, sure: true },
+        .Conditional => p.size_of(node.a, mut known).then(p.size_of(node.b, mut known)).or(p.size_of(node.c, mut known)),
+        _ => Size { least: 0, most: 0, sure: false },
+    }
+}

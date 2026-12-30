@@ -1,0 +1,374 @@
+/// The fast JSON parser. It accepts exactly what jq accepts; when it refuses a text,
+/// [[diagnose]] replays jq's state machine to produce the message.
+namespace jqb.json
+
+pub const MAX_DEPTH: u64 = 10000
+/// Above this many pairs, duplicate keys are found with a hash table.
+priv const SMALL_OBJECT: u64 = 12
+
+/// What [[Parser.next]] found.
+@derive(Copy)
+pub enum Step {
+    Value { value: Val },
+    End,
+    Bad,
+}
+
+/// Reads consecutive values from `heap.text[at..end]`.
+pub struct Parser {
+    pub at: u64,
+    pub end: u64,
+    /// Whether the input is valid UTF-8, so strings need no repair.
+    pub clean: bool,
+    priv pending: Vec<Val>,
+    priv opens: Vec<u64>,
+    priv table: Vec<u32>,
+}
+
+/// A parser of text yet to come after `at`.
+pub fn Parser.waiting(at: u64) -> Parser { Parser { at, end: at, clean: true, pending: [], opens: [], table: [] } }
+
+pub fn Parser.new(h: Heap, at: u64, end: u64) -> Parser {
+    let clean = try { std.bytes.validate_utf8(h.text.view_range(at, end))?; true } catch { std.Malformed { .. } => false }
+    Parser { at, end, clean, pending: [], opens: [], table: [] }
+}
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// The first offset in `[at, end)` holding a quote, a backslash, DEL or a control character.
+@inline
+priv fn find_special(d: [u8], from: u64, end: u64) -> u64 {
+    let at = from
+    while at + 32 <= end {
+        let v = std.simd.u8x32.load(d, at)
+        let hits = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 0, 0x1f))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, '"', '"'))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, '\\', '\\'))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 0x7f, 0x7f))
+        if hits != 0 { return at + hits.trailing_zeros().to_u64() }
+        at += 32
+    }
+    while at < end {
+        let c = d[at]
+        if c < 0x20 || c == '"' || c == '\\' || c == 0x7f { return at }
+        at += 1
+    }
+    end
+}
+
+priv fn hex4(d: [u8], at: u64) -> Option<u32> {
+    let r: u32 = 0
+    for i in 0..4 {
+        let c = d[at + i]
+        let n: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return .None }
+        r = r * 16 + n.to_u32()
+    }
+    .Some(r)
+}
+
+/// Length of the UTF-8 sequence at `at`, negative when jq would replace those bytes with U+FFFD.
+priv fn utf8_step(d: [u8], at: u64, end: u64) -> i64 {
+    let c = d[at]
+    if c < 0x80 { return 1 }
+    if c < 0xc2 || c > 0xf4 { return -1 }
+    let n: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    if n > end - at { return -(end - at).to_i64() }
+    let cp: u32 = if n == 2 { (c & 0x1f).to_u32() } else if n == 3 { (c & 0x0f).to_u32() } else { (c & 7).to_u32() }
+    for i in 1..n {
+        let b = d[at + i]
+        if b & 0xc0 != 0x80 { return -i.to_i64() }
+        cp = (cp << 6) | (b & 0x3f).to_u32()
+    }
+    let least: u32 = if n == 2 { 0x80 } else if n == 3 { 0x800 } else { 0x10000 }
+    if cp < least || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff { return -n.to_i64() }
+    n.to_i64()
+}
+
+/// Appends `d[from..to]`, replacing malformed UTF-8 as jq does.
+pub fn push_repaired(mut out: std.bytes.Bytes, d: [u8], from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let n = utf8_step(d, at, to)
+        if n > 0 {
+            out.push_bytes(d[at..at + n.to_u64()])
+            at += n.to_u64()
+        } else {
+            out.push_scalar(0xfffd)
+            at += (-n).to_u64()
+        }
+    }
+}
+
+/// Decodes the escaped or malformed string body at `[from, to)` onto the end of the text buffer.
+priv fn decode_string(mut h: Heap, from: u64, to: u64, clean: bool) -> Option<Val> {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let d = h.text.view_of()
+    let at = from
+    while at < to {
+        let stop = find_special(d, at, to)
+        out.push_bytes(d[at..stop])
+        at = stop
+        if at == to { break }
+        let c = d[at]
+        if c != '\\' {
+            if c < 0x20 { return .None }
+            out.push_byte(c)
+            at += 1
+            continue
+        }
+        at += 1
+        if at >= to { return .None }
+        let e = d[at]
+        at += 1
+        if e == '"' || e == '\\' || e == '/' { out.push_byte(e) }
+        else if e == 'b' { out.push_byte(8) }
+        else if e == 'f' { out.push_byte(12) }
+        else if e == 't' { out.push_byte(9) }
+        else if e == 'n' { out.push_byte(10) }
+        else if e == 'r' { out.push_byte(13) }
+        else if e == 'u' {
+            if at + 4 > to { return .None }
+            let .Some(cp) = hex4(d, at) else { return .None }
+            at += 4
+            if cp >= 0xd800 && cp <= 0xdbff {
+                if at + 6 > to || d[at] != '\\' || d[at + 1] != 'u' { return .None }
+                let .Some(low) = hex4(d, at + 2) else { return .None }
+                if low < 0xdc00 || low > 0xdfff { return .None }
+                at += 6
+                cp = 0x10000 + (((cp - 0xd800) << 10) | (low - 0xdc00))
+            } else if cp >= 0xdc00 && cp <= 0xdfff {
+                cp = 0xfffd
+            }
+            out.push_scalar(cp)
+        } else {
+            return .None
+        }
+    }
+    let start = h.text.len()
+    if clean {
+        h.text.push_bytes(out)
+    } else {
+        push_repaired(mut h.text, out, 0, out.len())
+    }
+    .Some(of_range(STRING, start, h.text.len() - start))
+}
+
+/// Reads the string whose body starts at `p.at`, leaving `p.at` past the closing quote.
+@inline
+priv fn Parser.string(mut p: Parser, mut h: Heap) -> Option<Val> {
+    let from = p.at
+    let at = find_special(h.text.view_of(), from, p.end)
+    if at < p.end && h.text.byte(at) == '"' && p.clean {
+        p.at = at + 1
+        return .Some(of_range(STRING | PLAIN, from, at - from))
+    }
+    while at < p.end && h.text.byte(at) != '"' {
+        at += if h.text.byte(at) == '\\' { 2 } else { 1 }
+        if at < p.end { at = find_special(h.text.view_of(), at, p.end) }
+    }
+    if at >= p.end {
+        p.at = p.end
+        return .None
+    }
+    p.at = at + 1
+    decode_string(mut h, from, at, p.clean)
+}
+
+/// Reads a run of literal characters: a keyword or a number.
+@inline
+priv fn Parser.literal(mut p: Parser, mut h: Heap) -> Option<Val> {
+    let from = p.at
+    let to = from
+    {
+        let d = h.text.view_of()
+        while to < p.end {
+            let c = d[to]
+            if is_space(c) || c == ',' || c == '}' || c == ']' || c == '"' || c == ':' || c == '[' || c == '{' { break }
+            to += 1
+        }
+        p.at = to
+        let c = d[from]
+        if c == 't' { return if d[from..to] == b"true" { .Some(of_kind(TRUE)) } else { .None } }
+        if c == 'f' { return if d[from..to] == b"false" { .Some(of_kind(FALSE)) } else { .None } }
+        if c == 'n' && to - from > 1 && d[from + 1] == 'u' {
+            return if d[from..to] == b"null" { .Some(of_kind(NULL)) } else { .None }
+        }
+    }
+    h.number(from, to)
+}
+
+priv fn same_key(h: Heap, a: Val, b: Val) -> bool {
+    a.size() == b.size() && (a.bits == b.bits || h.bytes(a) == h.bytes(b))
+}
+
+priv fn hash_bytes(d: [u8]) -> u64 {
+    let x: u64 = 0xcbf2_9ce4_8422_2325
+    for b in d { x = (x ^ b.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    x ^ (x >> 29)
+}
+
+/// Copies the pairs from `pending[from..]` into the cells. A repeated key keeps its first position
+/// and its last value.
+priv fn Parser.close_object(mut p: Parser, mut h: Heap, from: u64) -> Val {
+    let at = h.cells.len()
+    let n = (p.pending.len() - from) / 2
+    if n <= SMALL_OBJECT {
+        let count: u64 = 0
+        for i in 0..n {
+            let key = p.pending[from + 2 * i]
+            let value = p.pending[from + 2 * i + 1]
+            let j: u64 = 0
+            while j < count && !same_key(h, h.cells[at + 2 * j], key) { j += 1 }
+            if j < count {
+                h.cells[at + 2 * j + 1] = value
+            } else {
+                h.cells.push(key)
+                h.cells.push(value)
+                count += 1
+            }
+        }
+        return of_range(OBJECT, at, count)
+    }
+    let slots: u64 = 32
+    while slots < 2 * n { slots *= 2 }
+    p.table = Vec.filled<u32>(slots, 0)
+    let count: u64 = 0
+    for i in 0..n {
+        let key = p.pending[from + 2 * i]
+        let value = p.pending[from + 2 * i + 1]
+        let s = hash_bytes(h.bytes(key)) & (slots - 1)
+        while p.table[s] != 0 && !same_key(h, h.cells[at + 2 * (p.table[s].to_u64() - 1)], key) { s = (s + 1) & (slots - 1) }
+        if p.table[s] != 0 {
+            h.cells[at + 2 * (p.table[s].to_u64() - 1) + 1] = value
+        } else {
+            h.cells.push(key)
+            h.cells.push(value)
+            count += 1
+            p.table[s] = count.to_u32()
+        }
+    }
+    of_range(OBJECT, at, count)
+}
+
+/// Each open container is its start in `pending`, doubled, plus 1 for an object.
+pub fn Parser.next(mut p: Parser, mut h: Heap) -> Step {
+    p.pending.clear()
+    p.opens.clear()
+    // jq counts a waiting object key against its depth limit.
+    let depth: u64 = 0
+    loop {
+        // Expect a value.
+        while p.at < p.end && is_space(h.text.byte(p.at)) { p.at += 1 }
+        if p.at >= p.end { return if p.opens.is_empty() { .End } else { .Bad } }
+        let c = h.text.byte(p.at)
+        let value = of_kind(NULL)
+        if c == '"' {
+            p.at += 1
+            let .Some(v) = p.string(mut h) else { return .Bad }
+            value = v
+        } else if c == '{' || c == '[' {
+            if depth >= MAX_DEPTH { return .Bad }
+            p.at += 1
+            while p.at < p.end && is_space(h.text.byte(p.at)) { p.at += 1 }
+            if p.at >= p.end { return .Bad }
+            let n = h.text.byte(p.at)
+            if c == '[' {
+                if n != ']' {
+                    p.opens.push(2 * p.pending.len())
+                    depth += 1
+                    continue
+                }
+                p.at += 1
+                value = of_range(ARRAY, NO_CELLS + p.at, 0)
+            } else if n == '}' {
+                p.at += 1
+                value = of_range(OBJECT, NO_CELLS + p.at, 0)
+            } else {
+                p.opens.push(2 * p.pending.len() + 1)
+                depth += 2
+                if !p.key(mut h) { return .Bad }
+                continue
+            }
+        } else if c == ',' || c == ':' || c == ']' || c == '}' {
+            return .Bad
+        } else {
+            let .Some(v) = p.literal(mut h) else { return .Bad }
+            // jq reads the delimiter before it returns the literal, so a bad one discards both.
+            if p.opens.is_empty() && p.at < p.end {
+                let n = h.text.byte(p.at)
+                if n == ',' || n == ':' || n == ']' || n == '}' { return .Bad }
+            }
+            value = v
+        }
+        // A value is complete: attach it, closing every container that ends here.
+        while true {
+            if p.opens.is_empty() { return .Value(value) }
+            p.pending.push(value)
+            while p.at < p.end && is_space(h.text.byte(p.at)) { p.at += 1 }
+            if p.at >= p.end { return .Bad }
+            let n = h.text.byte(p.at)
+            p.at += 1
+            let open = p.opens[p.opens.len() - 1]
+            let object = open & 1 == 1
+            if n == ',' {
+                if object && !p.key(mut h) { return .Bad }
+                break
+            }
+            if n != (if object { '}' } else { ']' }) { return .Bad }
+            let from = open >> 1
+            if object {
+                value = p.close_object(mut h, from)
+                depth -= 2
+            } else {
+                let at = h.cells.len()
+                let count = p.pending.len() - from
+                for i in from..p.pending.len() { h.cells.push(p.pending[i]) }
+                value = of_range(ARRAY, at, count)
+                depth -= 1
+            }
+            p.pending.truncate(from)
+            p.opens.truncate(p.opens.len() - 1)
+        }
+    }
+}
+
+/// Reads `"key" :` onto `pending`.
+@inline
+priv fn Parser.key(mut p: Parser, mut h: Heap) -> bool {
+    while p.at < p.end && is_space(h.text.byte(p.at)) { p.at += 1 }
+    if p.at >= p.end || h.text.byte(p.at) != '"' { return false }
+    p.at += 1
+    let .Some(k) = p.string(mut h) else { return false }
+    while p.at < p.end && is_space(h.text.byte(p.at)) { p.at += 1 }
+    if p.at >= p.end || h.text.byte(p.at) != ':' { return false }
+    p.at += 1
+    p.pending.push(k)
+    true
+}
+
+/// The single value in `text[from..to]`, or jq's error for it. The bytes stay in use by the result.
+pub fn Heap.parse_text(mut h: Heap, from: u64, to: u64) -> Val {
+    let start = from + std.bytes.common_prefix_len(h.text.view_range(from, to), b"\xef\xbb\xbf")
+    let p = Parser.new(h, start, to)
+    let value = of_kind(INVALID)
+    let why = ""
+    match p.next(mut h) {
+        .Value { value: v } => {
+            value = v
+            match p.next(mut h) {
+                .Value { .. } => { why = "Unexpected extra JSON values" },
+                .End => {},
+                .Bad => { why = diagnose(mut h, start, to) },
+            }
+        },
+        .End => { why = "Expected JSON value" },
+        .Bad => { why = diagnose(mut h, start, to) },
+    }
+    if why.is_empty() { return value }
+    let shown = std.text.from_utf8_lossy(h.text.view_range(from, to))
+    h.fail_with("$why (while parsing '$shown')")
+}

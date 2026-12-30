@@ -1,0 +1,150 @@
+/// JSON values as 16-byte handles into one arena.
+namespace jqb.json
+
+/// Kinds in jq's sort order, which is also `jv_kind` order.
+pub const NULL: u64 = 1
+pub const FALSE: u64 = 2
+pub const TRUE: u64 = 3
+pub const NUMBER: u64 = 4
+pub const STRING: u64 = 5
+pub const ARRAY: u64 = 6
+pub const OBJECT: u64 = 7
+
+/// Set on a number whose digits live in the text buffer, to print them unchanged.
+pub const LITERAL: u64 = 8
+/// Set on a string that prints without any escape.
+pub const PLAIN: u64 = 16
+
+/// Set on the only handle of an array or object, which an update may then change in place. Every copy
+/// of a handle clears it on both. In a cell it counts only when the container of the cell has it too.
+pub const OWNED: u64 = 32
+
+/// Empty containers read from different places keep different offsets, from here on, because jq tells
+/// them apart when it checks a path.
+pub const NO_CELLS: u64 = 1125899906842624
+
+/// `meta` holds the kind in bits 0..3, flags in bits 3..8 and a length from bit 8. The length counts
+/// bytes for text, elements for arrays and pairs for objects. `bits` holds a double, or an offset
+/// into the text buffer or the cells.
+@derive(Copy)
+pub struct Val {
+    pub meta: u64,
+    pub bits: u64,
+}
+
+@inline(always)
+pub fn Val.kind(v: Val) -> u64 { v.meta & 7 }
+
+@inline(always)
+pub fn Val.size(v: Val) -> u64 { v.meta >> 8 }
+
+@inline(always)
+pub fn Val.is_literal(v: Val) -> bool { v.meta & LITERAL != 0 }
+
+@inline(always)
+pub fn Val.is_plain(v: Val) -> bool { v.meta & PLAIN != 0 }
+
+@inline(always)
+pub fn of_kind(kind: u64) -> Val { Val { meta: kind, bits: 0 } }
+
+@inline(always)
+pub fn of_f64(x: f64) -> Val { Val { meta: NUMBER, bits: x.to_bits() } }
+
+@inline(always)
+pub fn of_range(tag: u64, at: u64, size: u64) -> Val { Val { meta: tag | (size << 8), bits: at } }
+
+/// Owns every byte and cell a value can point to. The program's input comes first in `text`, so
+/// strings and number literals read from it need no copy.
+pub struct Heap {
+    pub text: std.bytes.Bytes,
+    pub cells: Vec<Val>,
+    /// Key lookup tables, filled on demand by [[Heap.find]].
+    pub tables: Vec<Table>,
+    /// Strings with spare room after them, the last few that grew.
+    pub growing: [Growing; 4],
+    pub grown: u64,
+    /// Where the last slice of a long string was, so that the next one need not count from the start.
+    pub cursor: Cursor,
+    /// Where what the program itself holds ends, which never moves or goes away.
+    pub text_base: u64,
+    pub cells_base: u64,
+}
+
+/// A place in the string `[at, at + size)`: `chars` characters and `bytes` bytes in. `total` is the
+/// length of the string in characters.
+@derive(Copy)
+pub struct Cursor {
+    pub at: u64,
+    pub size: u64,
+    pub total: u64,
+    pub chars: u64,
+    pub bytes: u64,
+}
+
+const NO_CURSOR: Cursor = Cursor { at: 0, size: 0, total: 0, chars: 0, bytes: 0 }
+
+/// A string at `at` that uses `used` bytes of the `room` set aside for it.
+@derive(Copy)
+pub struct Growing {
+    pub at: u64,
+    pub used: u64,
+    pub room: u64,
+}
+
+const NOT_GROWING: Growing = Growing { at: 0, used: 0, room: 0 }
+
+/// Forgets what was known about places in the heap, after they changed.
+pub fn Heap.forget(mut h: Heap) {
+    h.tables.clear()
+    h.growing = [NOT_GROWING, NOT_GROWING, NOT_GROWING, NOT_GROWING]
+    h.cursor = NO_CURSOR
+}
+
+pub fn Heap.new() -> Heap {
+    Heap { text: std.bytes.Bytes.new(), cells: [], tables: [], growing: [NOT_GROWING, NOT_GROWING, NOT_GROWING, NOT_GROWING], grown: 0, cursor: NO_CURSOR, text_base: 0, cells_base: 0 }
+}
+
+/// Makes everything so far permanent.
+pub fn Heap.seal(mut h: Heap) {
+    // Nothing sealed may grow in place, not even into the byte after it.
+    for i in 0..h.cells.len() {
+        let k = h.cells[i].kind()
+        if k == ARRAY || k == OBJECT { h.cells[i] = h.cells[i].sealed() }
+    }
+    h.text.push_byte(0)
+    h.text_base = h.text.len()
+    h.cells_base = h.cells.len()
+}
+
+/// `v` without the marks of a container that can grow or change in place.
+pub fn Val.sealed(v: Val) -> Val { if v.kind() >= ARRAY { Val { meta: v.meta & ~(GROWN | OWNED), bits: v.bits } } else { v } }
+
+/// `v` as one of several handles.
+@inline(always)
+pub fn Val.shared(v: Val) -> Val { Val { meta: v.meta & ~OWNED, bits: v.bits } }
+
+@inline(always)
+pub fn Val.is_owned(v: Val) -> bool { v.meta & OWNED != 0 }
+
+/// Drops everything unsealed but the text before `text`.
+pub fn Heap.reset(mut h: Heap, text: u64) {
+    h.text.truncate(text)
+    h.cells.truncate(h.cells_base)
+    // Later values reuse these offsets.
+    h.forget()
+}
+
+/// The bytes of a string or number literal.
+@inline(always)
+pub fn Heap.bytes(h: Heap, v: Val) -> [u8] { h.text.view_range(v.bits, v.bits + v.size()) }
+
+/// Copies `[u8]` text in and returns a string for it. `s` must be valid UTF-8.
+pub fn Heap.string(mut h: Heap, s: [u8]) -> Val {
+    let at = h.text.len()
+    h.text.push_bytes(s)
+    of_range(STRING, at, s.len())
+}
+
+/// The bytes of text and cells in use.
+@inline(always)
+pub fn Heap.size(h: Heap) -> u64 { h.text.len() + 16 * h.cells.len() }

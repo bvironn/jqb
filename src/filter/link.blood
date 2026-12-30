@@ -1,0 +1,343 @@
+/// Finds and loads the modules a program imports, after jq's `linker.c`.
+namespace jqb.filter
+
+/// Where modules are looked for.
+pub struct Paths {
+    /// The library directories: `-L` options, or jq's defaults.
+    pub search: Vec<str>,
+    /// The directory of the program file, or the current one.
+    pub program: str,
+    /// The directory of the executable, as typed.
+    pub binary: str,
+    pub home: Option<str>,
+}
+
+/// A name that a module brings in. The first match in a module's list wins.
+pub struct Imported {
+    /// The prefix of its functions, or the variable of a data file. Empty for `include`.
+    priv alias: str,
+    /// Which module, or [[NONE]] for a data file.
+    priv module: u32,
+    priv value: jqb.json.Val,
+}
+
+/// The main program or an imported library.
+pub struct Module {
+    pub source: Source,
+    priv imports: Vec<Imported>,
+    /// The `Def` of each function of a library, and its number once something calls it.
+    priv definitions: Vec<u32>,
+    priv functions: Vec<u32>,
+    priv loading: bool,
+}
+
+pub struct Linker {
+    /// The main program comes first.
+    pub modules: Vec<Module>,
+    pub errors: Vec<str>,
+}
+
+pub fn Linker.new(move main: Source) -> Linker {
+    Linker { modules: [Module { source: main, imports: [], definitions: [], functions: [], loading: true }], errors: [] }
+}
+
+/// The path without its last component, as `dirname` answers.
+pub fn directory_of(path: str) -> str {
+    let d = std.bytes.of_str(path)
+    let end = d.len()
+    while end > 1 && (d[end - 1] == '/' || d[end - 1] == '\\') { end -= 1 }
+    while end > 0 && d[end - 1] != '/' && d[end - 1] != '\\' { end -= 1 }
+    if end == 0 { return if d.len() > 1 && d[1] == ':' { "${path[0..2].clone()}." } else { "." } }
+    // A root keeps its separator.
+    let from = end
+    while end > 1 && (d[end - 1] == '/' || d[end - 1] == '\\') { end -= 1 }
+    if end > 0 && d[end - 1] == ':' { end = from }
+    path[0..end].clone()
+}
+
+/// The absolute form of `path`, or `path` itself when it is too long.
+pub fn full_path(path: str) -> str needs { Crt } {
+    let name = path.clone()
+    name.push("\0")
+    let out = Vec.filled<u8>(260, 0)
+    if Crt.full_path(mut out, std.bytes.of_str(name), 260).is_none() { return path.clone() }
+    std.text.from_utf8_lossy(out.view_range(0, std.bytes.find_byte(out, 0, out.len(), 0)))
+}
+
+priv fn is_relative(path: str) -> bool {
+    let d = std.bytes.of_str(path)
+    !(d.len() > 0 && d[0] == '\\') && !(d.len() > 1 && d[1] == ':')
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+
+/// Why `name` cannot name a module, if so.
+priv fn refused_name(name: str) -> Option<str> {
+    let d = std.bytes.of_str(name)
+    if std.bytes.find_byte(d, 0, d.len(), 0) < d.len() { return .Some("Module path contains a NUL byte") }
+    if name.contains("\\") { return .Some("Modules must be named by relative paths using '/', not '\\' ($name)") }
+    let last: Option<str> = .None
+    for part in name.split("/") {
+        if part == ".." { return .Some("Relative paths to modules may not traverse to parent directories ($name)") }
+        if last is .Some(before) { if before == part { return .Some("module names must not have equal consecutive components: $name") } }
+        last = .Some(part.clone())
+    }
+    .None
+}
+
+/// Looks for module `name` in `search`; relative directories start at `origin` when there is one.
+priv fn Paths.find(p: Paths, name: str, search: Vec<str>, suffix: str, origin: Option<str>) -> Result<str, str> needs { Crt, std.sys.Fs } {
+    if refused_name(name) is .Some(why) { return .Err(why) }
+    let homeless = ""
+    let parts = name.split("/")
+    let base: str = if parts.len() > 1 { "/${parts[parts.len() - 1]}" } else { name.clone() }
+    for entry in search {
+        let dir = entry.clone()
+        if dir.starts_with("~/") {
+            match p.home {
+                .Some(home) => { dir = "$home/${dir[2..dir.len()]}" },
+                .None => {
+                    homeless = " (Could not expand $dir. (Could not find home directory.))"
+                    continue
+                },
+            }
+        }
+        if dir.starts_with("$$ORIGIN/") {
+            dir = "${p.binary}/${dir[8..dir.len()]}"
+        } else if dir != "." && is_relative(dir) {
+            if origin is .Some(from) { dir = "$from/$dir" }
+        }
+        if dir.is_empty() { continue }
+        let tries: Vec<str> = ["$dir/$name$suffix", "$dir/$name/jq/main$suffix", "$dir/$name/$base$suffix"]
+        for t in tries {
+            let path = full_path(t)
+            if exists(path) { return .Ok(path) }
+        }
+    }
+    .Err("module not found: $name$homeless")
+}
+
+/// What an import asks for.
+priv struct Request {
+    priv name: str,
+    priv alias: str,
+    priv data: bool,
+    priv raw: bool,
+    priv optional: bool,
+    priv search: Vec<str>,
+}
+
+priv fn field(mut h: jqb.json.Heap, v: jqb.json.Val, name: str) -> jqb.json.Val {
+    let key = h.string(std.bytes.of_str(name))
+    h.lookup(v, key)
+}
+
+priv fn text_of(h: jqb.json.Heap, v: jqb.json.Val) -> str {
+    if v.kind() == jqb.json.STRING { std.text.from_utf8_lossy(h.bytes(v)) } else { "" }
+}
+
+priv fn request(mut h: jqb.json.Heap, v: jqb.json.Val, paths: Paths) -> Request {
+    let search: Vec<str> = []
+    let wanted = field(mut h, v, "search")
+    if wanted.kind() == jqb.json.INVALID {
+        search.push(".")
+        for s in paths.search { search.push(s.clone()) }
+    } else if wanted.kind() == jqb.json.ARRAY {
+        for i in 0..wanted.size() {
+            let s = h.cells[wanted.bits + i]
+            if s.kind() == jqb.json.STRING { search.push(text_of(h, s)) }
+        }
+    } else if wanted.kind() == jqb.json.STRING {
+        search.push(text_of(h, wanted))
+    }
+    let name = field(mut h, v, "relpath")
+    let alias = field(mut h, v, "as")
+    let data = field(mut h, v, "is_data")
+    let raw = field(mut h, v, "raw")
+    let optional = field(mut h, v, "optional")
+    Request {
+        name: text_of(h, name), alias: text_of(h, alias), data: data.kind() == jqb.json.TRUE, raw: raw.kind() == jqb.json.TRUE,
+        optional: optional.kind() == jqb.json.TRUE, search,
+    }
+}
+
+/// Loads what the `Program` node of the main program imports, and `~/.jq` when it exists.
+pub fn Linker.program(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, program: u32, paths: Paths) needs { Crt, std.sys.Fs } {
+    if !l.dependencies(mut t, mut h, 0, t.nodes[program.to_u64()].a, paths.program, paths) { return }
+    if paths.home is .Some(home) {
+        let r = Request { name: "", alias: "", data: false, raw: false, optional: true, search: [home.clone()] }
+        let _ = l.import(mut t, mut h, 0, r, paths.program, paths)
+    }
+}
+
+/// Imports a list for `module`. Answers false when jq gives up on the rest.
+priv fn Linker.dependencies(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, module: u64, list: u32, origin: str, paths: Paths) -> bool needs { Crt, std.sys.Fs } {
+    let items = t.items(list)
+    // The last import comes first, so it wins over earlier ones.
+    for k in 0..items.len() {
+        let node = t.nodes[t.nodes[items[items.len() - 1 - k].to_u64()].a.to_u64()]
+        let r = request(mut h, t.constants[node.a.to_u64()], paths)
+        if !l.import(mut t, mut h, module, r, origin, paths) { return false }
+    }
+    true
+}
+
+priv fn Linker.import(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, module: u64, r: Request, origin: str, paths: Paths) -> bool needs { Crt, std.sys.Fs } {
+    let path = match paths.find(r.name, r.search, if r.data { ".json" } else { ".jq" }, .Some(origin.clone())) {
+        .Ok(found) => found,
+        .Err(why) => {
+            if r.optional { return true }
+            l.errors.push("jq: error: $why\n")
+            return false
+        },
+    }
+    if r.data {
+        match load_value(mut h, path, r.raw) {
+            .Ok(value) => { l.modules[module].imports.push(Imported { alias: r.alias.clone(), module: NONE, value }) },
+            .Err(why) => { if !r.optional { l.errors.push("jq: error loading data file $path: $why\n") } },
+        }
+        return true
+    }
+    let known = NONE
+    for i in 1..l.modules.len() { if l.modules[i].source.name == path { known = i.to_u32() } }
+    if known != NONE && l.modules[known.to_u64()].loading {
+        l.errors.push("jq: error: circular import of $path\n")
+        return false
+    }
+    if known == NONE { known = l.load(mut t, mut h, path, r.optional, paths) }
+    if known != NONE { l.modules[module].imports.push(Imported { alias: r.alias.clone(), module: known, value: jqb.json.of_kind(jqb.json.NULL) }) }
+    true
+}
+
+/// Loads a library and what it imports, and answers its module, or [[NONE]] when it is unusable.
+priv fn Linker.load(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, path: str, optional: bool, paths: Paths) -> u32 needs { Crt, std.sys.Fs } {
+    let data = match read_file(path) {
+        .Ok(d) => d,
+        .Err(why) => {
+            if !optional { l.errors.push("jq: error loading data file $path: Could not open $path: $why\n") }
+            return NONE
+        },
+    }
+    let s = Source { name: path.clone(), text: std.bytes.of_str(std.text.from_utf8_lossy(data)), errors: [] }
+    let program = parse_library(mut s, mut t, mut h)
+    if s.errors.len() > 0 {
+        for e in s.errors { l.errors.push(e.clone()) }
+        return NONE
+    }
+    let node = t.nodes[program.to_u64()]
+    let definitions: Vec<u32> = []
+    for item in t.items(node.b) { definitions.push(t.nodes[item.to_u64()].a) }
+    let id = l.modules.len()
+    let functions = Vec.filled<u32>(definitions.len(), NONE)
+    l.modules.push(Module { source: s, imports: [], definitions, functions, loading: true })
+    let before = l.errors.len()
+    let _ = l.dependencies(mut t, mut h, id, node.a, directory_of(path), paths)
+    l.modules[id].loading = false
+    if l.errors.len() > before { NONE } else { id.to_u32() }
+}
+
+/// Parses `s`, which may only import and define.
+priv fn parse_library(mut s: Source, mut t: Tree, mut h: jqb.json.Heap) -> u32 {
+    let program = parse(mut s, mut t, mut h)
+    if s.errors.is_empty() && t.nodes[program.to_u64()].c != NONE {
+        s.errors.push("jq: error: jq: error: library should only have function definitions, not a main expression")
+    }
+    program
+}
+
+/// `modulemeta`: the metadata of a module with its imports and functions.
+pub fn Machine.module_metadata(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val needs { Crt, std.sys.Fs } {
+    if v.kind() != jqb.json.STRING { return m.h.fail_with("modulemeta input module name must be a string") }
+    let path = match m.paths.find(text_of(m.h, v), m.paths.search, ".jq", .None) { .Ok(found) => found, .Err(why) => { return m.h.fail_with(why) } }
+    let nothing = jqb.json.of_kind(jqb.json.NULL)
+    let data = match read_file(path) { .Ok(d) => d, .Err(_) => { return nothing } }
+    let s = Source { name: path, text: std.bytes.of_str(std.text.from_utf8_lossy(data)), errors: [] }
+    let t = Tree.new()
+    let program = parse_library(mut s, mut t, mut m.h)
+    if s.errors.len() > 0 {
+        for e in s.errors {
+            m.stderr.push_str(e)
+            m.stderr.push_byte('\n')
+        }
+        return nothing
+    }
+    let node = t.nodes[program.to_u64()]
+    let meta = if node.d == NONE { jqb.json.of_range(jqb.json.OBJECT, 0, 0) } else { t.constants[node.d.to_u64()] }
+    let imports: Vec<jqb.json.Val> = []
+    for item in t.items(node.a) { imports.push(t.constants[t.nodes[t.nodes[item.to_u64()].a.to_u64()].a.to_u64()]) }
+    let names: Vec<jqb.json.Val> = []
+    let seen: Vec<str> = []
+    for item in t.items(node.b) {
+        let def = t.nodes[t.nodes[item.to_u64()].a.to_u64()]
+        let name = "${t.names[def.a.to_u64()]}/${t.items(def.b).len()}"
+        if !seen.contains(name) {
+            names.push(m.h.string(std.bytes.of_str(name)))
+            seen.push(name)
+        }
+    }
+    let deps_key = m.h.string("deps")
+    let deps = m.h.array_of(imports)
+    meta = m.h.set_key(meta, deps_key, deps)
+    let defs_key = m.h.string("defs")
+    let defs = m.h.array_of(names)
+    m.h.set_key(meta, defs_key, defs)
+}
+
+pub fn Machine.search_list(mut m: Machine) -> jqb.json.Val {
+    let out: Vec<jqb.json.Val> = []
+    for s in m.paths.search { out.push(m.h.string(std.bytes.of_str(s))) }
+    m.h.array_of(out)
+}
+
+// Names from other modules, for the compiler
+
+/// The value of the data file imported as `$name`.
+pub fn Compiler.imported_value(c: Compiler, name: str) -> Option<jqb.json.Val> {
+    if c.module == NONE { return .None }
+    for i in c.modules[c.module.to_u64()].imports {
+        if i.module == NONE && (i.alias == name || "${i.alias}::${i.alias}" == name) { return .Some(i.value) }
+    }
+    .None
+}
+
+/// The function that `name` means outside the definition being compiled: an imported one, or an
+/// earlier one of the same library.
+pub fn Compiler.module_function(mut c: Compiler, name: str, arity: u64) -> Option<u32> {
+    if c.module == NONE { return .None }
+    let own = c.module.to_u64()
+    for k in 0..c.modules[own].imports.len() {
+        let module = c.modules[own].imports[k].module
+        if module == NONE { continue }
+        let short = name.clone()
+        let alias = c.modules[own].imports[k].alias.clone()
+        if !alias.is_empty() {
+            let prefix = "$alias::"
+            if !name.starts_with(prefix) { continue }
+            short = name[prefix.len()..name.len()].clone()
+        }
+        let all = c.modules[module.to_u64()].definitions.len()
+        if c.library_function(module, all, short, arity) is .Some(f) { return .Some(f) }
+    }
+    c.library_function(c.module, c.limit.to_u64(), name, arity)
+}
+
+/// The last function called `name` among the first `limit` of a library.
+priv fn Compiler.library_function(mut c: Compiler, module: u32, limit: u64, name: str, arity: u64) -> Option<u32> {
+    let m = module.to_u64()
+    for back in 0..limit {
+        let k = limit - 1 - back
+        let node = c.modules[m].definitions[k]
+        let def = c.tree.nodes[node.to_u64()]
+        if c.tree.names[def.a.to_u64()] != name || c.tree.items(def.b).len() != arity { continue }
+        if c.modules[m].functions[k] == NONE {
+            // It is bound outside every scope, where only itself can see it.
+            let id = c.functions.len().to_u32()
+            c.bindings.push(Binding { kind: .Function, name: def.a, arity: arity.to_u32(), index: id, depth: 0, outer: NONE, node })
+            let plain = std.mem.replace(mut c.plain, false)
+            c.modules[m].functions[k] = c.later(node, (c.bindings.len() - 1).to_u32(), 1, module, k.to_u32())
+            c.plain = plain
+        }
+        return .Some(c.modules[m].functions[k])
+    }
+    .None
+}

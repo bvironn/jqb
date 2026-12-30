@@ -1,0 +1,213 @@
+/// Replays jq's byte-wise parser (`scan`, `parse_token` and `check_literal` in `jv_parse.c`) to name
+/// the first error in a text. It runs only after the fast parser refuses, so it favors fidelity.
+namespace jqb.json
+
+/// What the parser holds as its last complete value.
+@derive(Copy, Eq)
+priv enum Held { Nothing, Text, Number, Other }
+
+@derive(Copy, Eq)
+priv enum Slot { Array, Object, Key }
+
+priv struct Machine {
+    priv slots: Vec<Slot>,
+    /// Members already attached to each open slot.
+    priv counts: Vec<u64>,
+    priv held: Held,
+}
+
+priv fn Machine.top(m: Machine) -> Option<Slot> {
+    if m.slots.is_empty() { .None } else { .Some(m.slots[m.slots.len() - 1]) }
+}
+
+priv fn Machine.hold(mut m: Machine, value: Held) -> Option<str> {
+    if m.held != .Nothing { return .Some("Expected separator between values") }
+    m.held = value
+    .None
+}
+
+priv fn Machine.open(mut m: Machine, slot: Slot) -> Option<str> {
+    if m.slots.len() >= MAX_DEPTH { return .Some("Exceeds depth limit for parsing") }
+    if m.held != .Nothing { return .Some("Expected separator between values") }
+    m.slots.push(slot)
+    m.counts.push(0)
+    .None
+}
+
+priv fn Machine.close(mut m: Machine) {
+    m.slots.truncate(m.slots.len() - 1)
+    m.counts.truncate(m.counts.len() - 1)
+}
+
+/// Attaches the held value to the open array, or to the object below its waiting key.
+priv fn Machine.attach(mut m: Machine) {
+    if m.top() is .Some(.Key) { m.close() }
+    let last = m.counts.len() - 1
+    m.counts[last] = m.counts[last] + 1
+    m.held = .Nothing
+}
+
+priv fn Machine.token(mut m: Machine, c: u8) -> Option<str> {
+    let top = m.top()
+    if c == '[' { return m.open(.Array) }
+    if c == '{' { return m.open(.Object) }
+    if c == ':' {
+        if m.held == .Nothing { return .Some("Expected string key before ':'") }
+        if !(top is .Some(.Object)) { return .Some("':' not as part of an object") }
+        if m.held != .Text { return .Some("Object keys must be strings") }
+        m.slots.push(.Key)
+        m.counts.push(0)
+        m.held = .Nothing
+        return .None
+    }
+    if c == ',' {
+        if m.held == .Nothing { return .Some("Expected value before ','") }
+        if m.slots.is_empty() { return .Some("',' not as part of an object or array") }
+        if top is .Some(.Object) { return .Some("Objects must consist of key:value pairs") }
+        m.attach()
+        return .None
+    }
+    if c == ']' {
+        if !(top is .Some(.Array)) { return .Some("Unmatched ']'") }
+        if m.held != .Nothing {
+            m.attach()
+        } else if m.counts[m.counts.len() - 1] != 0 {
+            return .Some("Expected another array element")
+        }
+    } else {
+        if m.slots.is_empty() { return .Some("Unmatched '}'") }
+        if m.held != .Nothing {
+            if !(top is .Some(.Key)) { return .Some("Objects must consist of key:value pairs") }
+            m.attach()
+        } else {
+            if !(top is .Some(.Object)) { return .Some("Unmatched '}'") }
+            if m.counts[m.counts.len() - 1] != 0 { return .Some("Expected another key-value pair") }
+        }
+    }
+    m.close()
+    m.held = .Other
+    .None
+}
+
+/// The error in a string body, or `.None` when it decodes.
+priv fn string_error(d: [u8], from: u64, to: u64) -> Option<str> {
+    let at = from
+    while at < to {
+        let c = d[at]
+        at += 1
+        if c != '\\' {
+            if c < 0x20 {
+                return .Some("Invalid string: control characters from U+0000 through U+001F must be escaped")
+            }
+            continue
+        }
+        if at >= to { return .Some("Expected escape character at end of string") }
+        let e = d[at]
+        at += 1
+        if e == 'u' {
+            if at + 4 > to { return .Some("Invalid \\uXXXX escape") }
+            let .Some(cp) = hex4(d, at) else { return .Some("Invalid characters in \\uXXXX escape") }
+            at += 4
+            if cp >= 0xd800 && cp <= 0xdbff {
+                let bad = "Invalid \\uXXXX\\uXXXX surrogate pair escape"
+                if at + 6 > to || d[at] != '\\' || d[at + 1] != 'u' { return .Some(bad) }
+                let low = hex4(d, at + 2) ?? 0
+                if low < 0xdc00 || low > 0xdfff { return .Some(bad) }
+                at += 6
+            }
+        } else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 't' || e == 'n' || e == 'r') {
+            return .Some("Invalid escape")
+        }
+    }
+    .None
+}
+
+/// Finishes the literal at `[from, to)`, as `check_literal` does.
+priv fn Machine.literal(mut m: Machine, mut h: Heap, from: u64, to: u64) -> Option<str> {
+    if from == to { return .None }
+    let c = h.text.byte(from)
+    if c == '\'' { return .Some("Invalid string literal; expected \", but got '") }
+    let word: str = if c == 't' { "true" } else if c == 'f' { "false" }
+        else if c == 'n' && to - from > 1 && h.text.byte(from + 1) == 'u' { "null" } else { "" }
+    if !word.is_empty() {
+        if h.text.view_range(from, to) != std.bytes.of_str(word) { return .Some("Invalid literal") }
+        return m.hold(.Other)
+    }
+    if h.number(from, to).is_none() { return .Some("Invalid numeric literal") }
+    m.hold(.Number)
+}
+
+/// The first error in a text and where it is.
+pub struct Diagnosis {
+    pub message: str,
+    /// Past the byte that revealed the error.
+    pub at: u64,
+    pub line: u64,
+    pub column: u64,
+    /// Whether only the end of the text shows the error.
+    pub at_end: bool,
+}
+
+/// A scanner that reads on after the error in `h.text[from..end]`, from the next line or chunk.
+/// `lead` is how far into its chunk `from` is.
+pub fn Diagnosis.resume(d: Diagnosis, h: Heap, from: u64, end: u64, lead: u64) -> Scanner {
+    let at = d.at
+    while at > from && h.text.byte(at - 1) != '\n' { at -= 1 }
+    let size = d.at - at + (if at == from { lead } else { 0 })
+    let limit = std.num.min(d.at + (CHUNK - size % CHUNK) % CHUNK, end)
+    let stop = std.bytes.find_byte(h.text.view_of(), d.at, limit, '\n')
+    Scanner.after(if stop < limit { stop + 1 } else { limit }, end, d.line, d.column)
+}
+
+/// The message for the first error in `h.text[from..end]`.
+pub fn diagnose(mut h: Heap, from: u64, end: u64) -> str {
+    let d = diagnose_at(mut h, from, end, 1, 0)
+    d.message
+}
+
+/// Finds the first error in `h.text[from..end]`, which starts at the line and column given.
+pub fn diagnose_at(mut h: Heap, from: u64, end: u64, first_line: u64, first_column: u64) -> Diagnosis {
+    let line = first_line
+    let column = first_column
+    let m = Machine { slots: [], counts: [], held: .Nothing }
+    let token = from
+    let in_string = false
+    let escaped = false
+    for i in from..end {
+        let c = h.text.byte(i)
+        column += 1
+        if c == '\n' {
+            line += 1
+            column = 0
+        }
+        let error: Option<str> = .None
+        if in_string {
+            if c == '"' && !escaped {
+                error = string_error(h.text.view_of(), token, i)
+                if error.is_none() { error = m.hold(.Text) }
+                in_string = false
+                token = i + 1
+            } else {
+                escaped = c == '\\' && !escaped
+            }
+        } else {
+            let structural = c == '[' || c == ']' || c == '{' || c == '}' || c == ',' || c == ':'
+            if is_space(c) || c == '"' || structural {
+                error = m.literal(mut h, token, i)
+                token = i + 1
+                if m.slots.is_empty() && error.is_none() { m.held = .Nothing }
+                if error.is_none() && c == '"' {
+                    in_string = true
+                    escaped = false
+                } else if error.is_none() && structural {
+                    error = m.token(c)
+                }
+            }
+        }
+        if m.slots.is_empty() && error.is_none() { m.held = .Nothing }
+        if error is .Some(why) { return Diagnosis { message: "$why at line $line, column $column", at: i + 1, line, column, at_end: false } }
+    }
+    let why = "Unfinished JSON term"
+    if in_string { why = "Unfinished string" } else if m.literal(mut h, token, end) is .Some(e) { why = e }
+    Diagnosis { message: "$why at EOF at line $line, column $column", at: end, line, column, at_end: true }
+}

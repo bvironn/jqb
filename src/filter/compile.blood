@@ -1,0 +1,1024 @@
+/// Turns syntax trees into code for the machine in `run.blood`. The instruction sequences follow
+/// the `gen_*` functions of jq's `compile.c`, so evaluation order and backtracking are the same.
+namespace jqb.filter
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    /// Replaces the top with constant a.
+    Const,
+    /// Raises constant a.
+    ErrorConst,
+    /// Puts constant a under the top.
+    Under,
+    Dup, Dup2, Pop,
+    /// a: slot, b: level
+    Load, Take, Store, StoreUndo, Append, Range, GenLabel, CheckLabel,
+    /// a: 1 to suppress errors
+    Index, Each,
+    /// a: constant key, b: 1 to suppress errors
+    IndexConst,
+    /// a: target
+    Fork, TryBegin, Jump, JumpFalse, DestructureAlt,
+    TryEnd, Backtrack, Insert, SubBegin, SubEnd, PathBegin, PathEnd,
+    /// a: operator. The left side is on top, or under the right one.
+    Apply, ApplyUnder,
+    /// a: operator, b: constant right side
+    ApplyConst,
+    /// Between these no path is recorded.
+    NestIn, NestOut,
+    /// Puts a variable under the top. a, b: as `Load`
+    UnderLoad,
+    /// As `JumpFalse`, but takes the value
+    PopFalse,
+    /// a: native function, b: argument count
+    Native,
+    /// a: function or closure slot, b: level, c: argument count, doubled, plus 1 for a function.
+    /// One `Arg` per argument follows: a and b as here, c: 1 for a function.
+    Call, TailCall, Arg,
+    Return,
+    /// Puts the top once more, leaving the lower one owned.
+    Borrow,
+    /// a: target while a path is being recorded
+    Untracked,
+    /// a: slot for the number of forks; `Commit` drops those made since
+    Mark, Commit,
+    /// a: slot of the root, b: slot of the path. Pushes the value there; sets it from the top, leaving
+    /// the new root; pushes the root without it.
+    UpdateGet, UpdateSet, UpdateDelete,
+    /// a: slot of the paths to delete. Adds the path in slot b; or deletes them from the top.
+    UpdateSkip, UpdateFinish,
+    /// a: slot whose value it pushes
+    UpdateItem,
+}
+
+/// Strings that natives answer with: the keys of match objects, the names of kinds in the order of
+/// their numbers, and the keys of entries.
+const NAMES: [str; 19] = [
+    "offset", "length", "string", "name", "captures", "null", "null", "boolean", "boolean", "number", "string", "array", "object", "key", "Key", "name", "Name",
+    "value", "Value",
+]
+const NAME_KINDS: u64 = 5
+const NAME_KEY: u64 = 13
+const NAME_CAPITAL_KEY: u64 = 14
+const NAME_NAME: u64 = 15
+const NAME_CAPITAL_NAME: u64 = 16
+const NAME_VALUE: u64 = 17
+const NAME_CAPITAL_VALUE: u64 = 18
+
+/// The level of functions that never look outside themselves.
+pub const ROOT: u32 = 65535
+
+@derive(Copy)
+pub struct Ins {
+    pub code: Code,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+@derive(Copy)
+pub struct Function {
+    pub entry: u32,
+    pub closures: u32,
+    pub slots: u32,
+}
+
+@derive(Copy, Eq)
+priv enum Bound { Variable, Function, Parameter }
+
+@derive(Copy)
+priv struct Binding {
+    priv kind: Bound,
+    priv name: u32,
+    priv arity: u32,
+    /// The slot, or the function once something calls it.
+    priv index: u32,
+    priv depth: u32,
+    priv outer: u32,
+    /// The `Def` of a function.
+    priv node: u32,
+}
+
+/// A function whose body waits until the current one is done.
+@derive(Copy)
+priv struct Waiting {
+    priv function: u32,
+    /// A `Def`, or the body of an argument.
+    priv node: u32,
+    priv scope: u32,
+    priv depth: u32,
+    /// Its module and, in a library, how many definitions come before it.
+    priv module: u32,
+    priv limit: u32,
+    priv plain: bool,
+}
+
+/// How many functions jq allows directly inside another.
+priv const MOST_FUNCTIONS: u64 = 4095
+
+/// Frame cells before the closures: see `Machine.enter`.
+pub const FRAME: u32 = 2
+
+pub struct Compiler {
+    pub tree: Tree,
+    pub code: Vec<Ins>,
+    pub functions: Vec<Function>,
+    /// The name of each function, for listings.
+    pub names: Vec<str>,
+    /// The main program and the libraries it uses.
+    pub modules: Vec<Module>,
+    /// What went wrong, in jq's order once [[Compiler.program]] is done.
+    pub errors: Vec<str>,
+    /// Named program arguments, an object.
+    pub args: jqb.json.Val,
+    /// The environment object, for `$$ENV`.
+    pub env: jqb.json.Val,
+    /// The strings of [[NAMES]], made before any input is read.
+    pub names_used: Vec<jqb.json.Val>,
+    priv bindings: Vec<Binding>,
+    priv scope: u32,
+    priv depth: u32,
+    priv slots: u32,
+    /// Functions still to compile, by the depth of the body that holds them.
+    priv waiting: Vec<Vec<Waiting>>,
+    priv module: u32,
+    priv limit: u32,
+    /// Whether to use only jq's own definitions, in code that runs while recording a path. This also
+    /// keeps nested updates, which compile both ways, from doubling the code at each level.
+    pub plain: bool,
+    /// Where the current body stands among all, and whether it has an error. jq reports the errors
+    /// of a body before those of the functions in it, and hides these when it has any.
+    priv place: Vec<u32>,
+    priv failed: bool,
+    priv problems: Vec<(Vec<u32>, str)>,
+    /// The `?//` pattern list being compiled, whose options store into the same slots.
+    priv sharing: u32,
+    /// Function of each entry of `BUILTINS`, or [[NONE]].
+    priv builtins: Vec<u32>,
+}
+
+pub fn Compiler.new(move tree: Tree, move modules: Vec<Module>, args: jqb.json.Val, env: jqb.json.Val) -> Compiler {
+    Compiler {
+        tree, code: [], functions: [], names: ["main"], modules, errors: [], args, env,
+        names_used: [], bindings: [], scope: NONE, depth: 0, slots: 0, waiting: [], module: 0, limit: 0, plain: false,
+        place: [], failed: false, problems: [], sharing: NONE, builtins: Vec.filled<u32>(BUILTINS.len(), NONE),
+    }
+}
+
+pub fn Compiler.emit(mut c: Compiler, code: Code, a: u32, b: u32) { c.code.push(Ins { code, a, b, c: 0 }) }
+
+/// Emits a branch and answers its address, for [[Compiler.land]].
+pub fn Compiler.branch(mut c: Compiler, code: Code, a: u32, b: u32) -> u64 {
+    c.emit(code, a, b)
+    c.code.len() - 1
+}
+
+/// Points the branch at `at` to the next instruction.
+pub fn Compiler.land(mut c: Compiler, at: u64) {
+    let i = c.code[at]
+    c.code[at] = Ins { code: i.code, a: c.code.len().to_u32(), b: i.b, c: i.c }
+}
+
+pub fn Compiler.slot(mut c: Compiler) -> u32 {
+    let s = c.slots
+    c.slots += 1
+    s
+}
+
+priv fn Compiler.bind(mut c: Compiler, kind: Bound, name: u32, arity: u32, index: u32, node: u32) {
+    c.bindings.push(Binding { kind, name, arity, index, depth: c.depth, outer: c.scope, node })
+    c.scope = (c.bindings.len() - 1).to_u32()
+}
+
+priv fn Compiler.bind_variable(mut c: Compiler, name: u32) -> u32 {
+    let s = c.slot()
+    c.bind(.Variable, name, 0, s, NONE)
+    s
+}
+
+/// Compiles the program body `node`, or the identity for [[NONE]], and everything it uses.
+pub fn Compiler.program(mut c: Compiler, mut h: jqb.json.Heap, definitions: u32, node: u32) {
+    for name in NAMES {
+        let v = h.string(std.bytes.of_str(name))
+        v.meta = v.meta | jqb.json.PLAIN
+        c.names_used.push(v)
+    }
+    c.functions.push(Function { entry: 0, closures: 0, slots: 0 })
+    c.slots = FRAME
+    for item in c.tree.items(definitions) {
+        let def = c.tree.nodes[item.to_u64()].a
+        c.define(def)
+    }
+    if node != NONE { c.gen(mut h, node) }
+    c.finish(mut h, 0, 0, 0)
+    c.problems.sort_by() { (a: (Vec<u32>, str), b: (Vec<u32>, str)) -> Ordering => compare_places(a.0, b.0) }
+    for i in 0..c.problems.len() {
+        let place = c.problems[i].0
+        let hidden = false
+        for q in c.problems {
+            let body = q.0.len() - 2
+            if body + 2 < place.len() && place[0..body] == q.0[0..body] { hidden = true }
+        }
+        // Code compiled two ways shows its errors twice.
+        if !hidden && !c.errors.contains(c.problems[i].1) { c.errors.push(c.problems[i].1.clone()) }
+    }
+}
+
+priv fn compare_places(a: Vec<u32>, b: Vec<u32>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+priv fn Compiler.define(mut c: Compiler, def: u32) {
+    let d = c.tree.nodes[def.to_u64()]
+    c.bind(.Function, d.a, c.tree.items(d.b).len().to_u32(), NONE, def)
+}
+
+/// The code of every function, for `--debug-dump-disasm`. It shows this program's instructions,
+/// not jq's bytecode.
+pub fn Compiler.listing(c: Compiler) -> str {
+    let out = ""
+    for f in 0..c.functions.len() {
+        if f > 0 { out.push("${c.names[f]}:$f:\n") }
+        let at = c.functions[f].entry.to_u64()
+        loop {
+            let i = c.code[at]
+            out.push("  $at ${i.code} ${i.a} ${i.b} ${i.c}\n")
+            at += 1
+            if i.code == .Return || at == c.code.len() { break }
+        }
+    }
+    out
+}
+
+/// Ends the function being compiled, then compiles those it introduced.
+priv fn Compiler.finish(mut c: Compiler, mut h: jqb.json.Heap, function: u32, entry: u32, closures: u32) {
+    c.emit(.Return, 0, 0)
+    c.functions[function.to_u64()] = Function { entry, closures, slots: c.slots }
+    c.mark_tail_calls(entry.to_u64())
+    let depth = c.depth.to_u64()
+    if depth >= c.waiting.len() { return }
+    if c.failed {
+        c.waiting[depth].clear()
+        return
+    }
+    let place = c.place.clone()
+    while c.waiting[depth].len() > 0 {
+        let next = std.mem.replace(mut c.waiting[depth], Vec.new<Waiting>())
+        for w in next {
+            c.place = place.clone()
+            c.place.push(1)
+            // Libraries come before the main program.
+            c.place.push(if w.module == 0 { NONE } else { w.module })
+            c.place.push(w.node)
+            c.function(mut h, w)
+        }
+    }
+}
+
+priv fn Compiler.function(mut c: Compiler, mut h: jqb.json.Heap, w: Waiting) {
+    c.scope = w.scope
+    c.depth = w.depth
+    c.module = w.module
+    c.limit = w.limit
+    c.plain = w.plain
+    c.failed = false
+    c.slots = FRAME
+    let entry = c.code.len().to_u32()
+    let node = c.tree.nodes[w.node.to_u64()]
+    let closures: u32 = 0
+    if node.kind == .Def {
+        let params = c.tree.items(node.b)
+        closures = params.len().to_u32()
+        for p in params {
+            let param = c.tree.nodes[c.tree.nodes[p.to_u64()].a.to_u64()]
+            let s = c.slot()
+            c.bind(.Parameter, param.a, 0, s, NONE)
+        }
+        for i in 0..params.len() {
+            let param = c.tree.nodes[c.tree.nodes[params[i].to_u64()].a.to_u64()]
+            if param.b == 1 {
+                // `def f($$x): b` is `def f(x): x as $$x | b`.
+                c.emit(.Dup, 0, 0)
+                c.emit(.SubBegin, 0, 0)
+                c.code.push(Ins { code: .Call, a: FRAME + i.to_u32(), b: 0, c: 0 })
+                c.emit(.SubEnd, 0, 0)
+                c.emit(.Pop, 0, 0)
+                let s = c.bind_variable(param.a)
+                c.emit(.Store, s, 0)
+            }
+        }
+        c.gen(mut h, node.c)
+    } else {
+        c.gen(mut h, w.node)
+    }
+    c.finish(mut h, w.function, entry, closures)
+}
+
+/// Reuses the frame of a call in tail position when none of its closures needs that frame.
+priv fn Compiler.mark_tail_calls(mut c: Compiler, entry: u64) {
+    for at in entry..c.code.len() {
+        let i = c.code[at]
+        if i.code == .Call && i.b != 0 {
+            let count = (i.c >> 1).to_u64()
+            let free = true
+            for k in 1..=count { if c.code[at + k].b == 0 { free = false } }
+            let next = at + count + 1
+            while c.code[next].code == .Jump { next = c.code[next].a.to_u64() }
+            if free && c.code[next].code == .Return { c.code[at] = Ins { code: .TailCall, a: i.a, b: i.b, c: i.c } }
+        }
+    }
+}
+
+/// `node` with the input kept under its result.
+priv fn Compiler.sub(mut c: Compiler, mut h: jqb.json.Heap, node: u32) {
+    let n = c.tree.nodes[node.to_u64()]
+    if n.kind == .Identity {
+        c.emit(.Dup, 0, 0)
+    } else if n.kind == .Const {
+        c.emit(.Under, n.a, 0)
+    } else if n.kind == .Var && c.find_variable(n.a, c.scope) != NONE {
+        let b = c.bindings[c.find_variable(n.a, c.scope).to_u64()]
+        c.emit(.UnderLoad, b.index, c.depth - b.depth)
+    } else {
+        c.emit(.SubBegin, 0, 0)
+        c.gen(mut h, node)
+        c.emit(.SubEnd, 0, 0)
+    }
+}
+
+pub fn Compiler.constant(mut c: Compiler, v: jqb.json.Val) -> u32 {
+    let distinct = v
+    if v.kind() >= jqb.json.ARRAY && v.size() == 0 { distinct.bits = 2 * jqb.json.NO_CELLS + c.tree.constants.len() }
+    c.tree.constants.push(distinct)
+    (c.tree.constants.len() - 1).to_u32()
+}
+
+/// Whether `node` never takes a step that a recorded path would show.
+priv fn Compiler.never_steps(c: Compiler, node: u32) -> bool {
+    let n = c.tree.nodes[node.to_u64()]
+    match n.kind {
+        .Identity | .Const | .Var => true,
+        .Binary => c.never_steps(n.a) && c.never_steps(n.b),
+        .Negate => c.never_steps(n.a),
+        _ => false,
+    }
+}
+
+/// `node` in the place of its input, with no path recorded.
+priv fn Compiler.operand_code(mut c: Compiler, mut h: jqb.json.Heap, node: u32) {
+    let quiet = c.never_steps(node)
+    if !quiet { c.emit(.NestIn, 0, 0) }
+    c.gen(mut h, node)
+    if !quiet { c.emit(.NestOut, 0, 0) }
+}
+
+/// The constant `k` as an operand: a small whole number is read as a double once.
+priv fn Compiler.operand(mut c: Compiler, h: jqb.json.Heap, k: u32) -> u32 {
+    let v = c.tree.constants[k.to_u64()]
+    if v.kind() != jqb.json.NUMBER || !v.is_literal() || v.size() > 15 { return k }
+    for d in h.bytes(v) { if d < '0' || d > '9' { return k } }
+    c.constant(jqb.json.of_f64(h.f64_of(v)))
+}
+
+priv fn Compiler.load_kind(mut c: Compiler, kind: u64) {
+    let k = c.constant(jqb.json.of_kind(kind))
+    c.emit(.Const, k, 0)
+}
+
+priv fn Compiler.report(mut c: Compiler, message: str, node: Node) {
+    let m = c.module.to_u64()
+    c.modules[m].source.errors.clear()
+    c.modules[m].source.report("jq: error: $message", node.start.to_u64(), node.end.to_u64())
+    let place = c.place.clone()
+    place.push(0)
+    place.push(node.start)
+    c.problems.push((place, c.modules[m].source.errors[0].clone()))
+    c.failed = true
+}
+
+/// Compiles `node`: it takes the input on top of the stack and leaves each output there.
+priv fn Compiler.gen(mut c: Compiler, mut h: jqb.json.Heap, node: u32) {
+    let scope = c.scope
+    let n = c.tree.nodes[node.to_u64()]
+    match n.kind {
+        .Identity => {},
+        .Const => { c.emit(.Const, n.a, 0) },
+        .ErrorConst => { c.emit(.ErrorConst, n.a, 0) },
+        .Index => {
+            let key = c.tree.nodes[n.b.to_u64()]
+            if key.kind == .Const {
+                c.gen(mut h, n.a)
+                c.emit(.IndexConst, key.a, n.c)
+            } else {
+                c.sub(mut h, n.b)
+                c.gen(mut h, n.a)
+                c.emit(.Index, n.c, 0)
+            }
+        },
+        .Slice => {
+            let empty = c.constant(jqb.json.of_range(jqb.json.OBJECT, 0, 0))
+            c.emit(.Under, empty, 0)
+            for (name, part) in [("start", n.b), ("end", n.c)] {
+                let text = h.string(std.bytes.of_str(name))
+                let key = c.constant(text)
+                c.emit(.Under, key, 0)
+                c.sub(mut h, part)
+                c.emit(.Insert, 0, 0)
+            }
+            c.gen(mut h, n.a)
+            c.emit(.Index, n.d, 0)
+        },
+        .Each => {
+            c.gen(mut h, n.a)
+            c.emit(.Each, n.c, 0)
+        },
+        .Pipe => {
+            c.gen(mut h, n.a)
+            c.gen(mut h, n.b)
+        },
+        .Comma => {
+            let fork = c.branch(.Fork, 0, 0)
+            c.gen(mut h, n.a)
+            let jump = c.branch(.Jump, 0, 0)
+            c.land(fork)
+            c.gen(mut h, n.b)
+            c.land(jump)
+        },
+        .And | .Or => {
+            c.emit(.Dup, 0, 0)
+            c.gen(mut h, n.a)
+            let first = c.branch(.JumpFalse, 0, 0)
+            c.emit(.Pop, 0, 0)
+            if n.kind == .And { c.truth(mut h, n.b) } else { c.load_kind(jqb.json.TRUE) }
+            let done = c.branch(.Jump, 0, 0)
+            c.land(first)
+            c.emit(.Pop, 0, 0)
+            if n.kind == .And { c.load_kind(jqb.json.FALSE) } else { c.truth(mut h, n.b) }
+            c.land(done)
+        },
+        .Alternative => { c.alternative(mut h, n.a, n.b) },
+        .Binary => {
+            let right = c.tree.nodes[n.b.to_u64()]
+            if right.kind == .Const {
+                c.operand_code(mut h, n.a)
+                c.emit(.ApplyConst, n.c, c.operand(h, right.a))
+            } else if c.tree.nodes[n.a.to_u64()].kind == .Identity {
+                c.emit(.Dup, 0, 0)
+                c.operand_code(mut h, n.b)
+                c.emit(.ApplyUnder, n.c, 0)
+            } else {
+                c.sub(mut h, n.b)
+                c.operand_code(mut h, n.a)
+                c.emit(.Apply, n.c, 0)
+            }
+        },
+        .Update => {
+            c.lend(n.b)
+            c.gen(mut h, n.b)
+            let name = c.tree.name(b"*tmp")
+            let s = c.bind_variable(name)
+            c.emit(.Store, s, 0)
+            let input = c.tree.node(.Identity, NONE, NONE, NONE)
+            let value = c.tree.node(.Var, name, NONE, NONE)
+            let change = if n.c == ALTERNATIVE { c.tree.node(.Alternative, input, value, NONE) } else { c.tree.node(.Binary, input, value, n.c) }
+            let path = c.tree.node(.Item, n.a, NONE, NONE)
+            let list = c.tree.node(.Item, change, NONE, path)
+            let args = c.tree.items(list)
+            c.modify(mut h, args)
+        },
+        .Negate => {
+            c.gen(mut h, n.a)
+            c.emit(.Native, native_id("_negate", 0), 0)
+        },
+        .Collect => {
+            c.emit(.Dup, 0, 0)
+            let empty = c.constant(jqb.json.of_range(jqb.json.ARRAY, 0, 0))
+            c.emit(.Const, empty, 0)
+            let s = c.slot()
+            c.emit(.Store, s, 0)
+            let fork = c.branch(.Fork, 0, 0)
+            c.gen(mut h, n.a)
+            c.emit(.Append, s, 0)
+            c.emit(.Backtrack, 0, 0)
+            c.land(fork)
+            c.emit(.Take, s, 0)
+        },
+        .Object => {
+            let empty = c.constant(jqb.json.of_range(jqb.json.OBJECT, 0, 0))
+            c.emit(.Under, empty, 0)
+            for p in c.tree.items(n.a) {
+                let pair = c.tree.nodes[p.to_u64()]
+                c.sub(mut h, pair.a)
+                c.sub(mut h, pair.b)
+                c.emit(.Insert, 0, 0)
+            }
+            c.emit(.Pop, 0, 0)
+        },
+        .KeyValue => {
+            c.emit(.Pop, 0, 0)
+            c.emit(.Dup2, 0, 0)
+            c.emit(.Dup2, 0, 0)
+            c.emit(.Index, 0, 0)
+        },
+        .Reduce | .Foreach => { c.fold(mut h, n) },
+        .Bind => {
+            if c.tree.items(n.b).len() == 1 { c.emit(.Dup, 0, 0) }
+            c.emit(.SubBegin, 0, 0)
+            c.gen(mut h, n.a)
+            if c.tree.items(n.b).len() > 1 { c.emit(.Dup, 0, 0) }
+            c.emit(.SubEnd, 0, 0)
+            c.emit(.Pop, 0, 0)
+            c.destructure(mut h, n.b)
+            c.gen(mut h, n.c)
+        },
+        .If => {
+            c.emit(.Dup, 0, 0)
+            c.operand_code(mut h, n.a)
+            let no = c.branch(.PopFalse, 0, 0)
+            c.gen(mut h, n.b)
+            let done = c.branch(.Jump, 0, 0)
+            c.land(no)
+            c.gen(mut h, n.c)
+            c.land(done)
+        },
+        .Try => {
+            let begin = c.branch(.TryBegin, 0, 0)
+            c.gen(mut h, n.a)
+            c.emit(.TryEnd, 0, 0)
+            let done = c.branch(.Jump, 0, 0)
+            c.land(begin)
+            if n.b == NONE { c.emit(.Backtrack, 0, 0) } else { c.gen(mut h, n.b) }
+            c.land(done)
+        },
+        .Label => {
+            let name = c.label_name(n.a)
+            let s = c.bind_variable(name)
+            c.emit(.GenLabel, s, 0)
+            let begin = c.branch(.TryBegin, 0, 0)
+            c.gen(mut h, n.b)
+            c.emit(.TryEnd, 0, 0)
+            let done = c.branch(.Jump, 0, 0)
+            c.land(begin)
+            c.emit(.CheckLabel, s, 0)
+            c.land(done)
+        },
+        .Break => {
+            let name = c.label_name(n.a)
+            c.variable(mut h, name, n, .Load)
+            c.emit(.Native, native_id("error", 0), 0)
+        },
+        .Var => { c.variable(mut h, n.a, n, .Load) },
+        .TakeVar => { c.variable(mut h, n.a, n, .Take) },
+        .Call => { c.call(mut h, n) },
+        .With => {
+            c.define(n.a)
+            c.gen(mut h, n.b)
+        },
+        _ => {},
+    }
+    c.scope = scope
+}
+
+priv fn Compiler.label_name(mut c: Compiler, name: u32) -> u32 {
+    let text = "*label-${c.tree.names[name.to_u64()]}"
+    c.tree.name(std.bytes.of_str(text))
+}
+
+/// `node` as `true` or `false`.
+priv fn Compiler.truth(mut c: Compiler, mut h: jqb.json.Heap, node: u32) {
+    c.gen(mut h, node)
+    c.branch_constants(jqb.json.TRUE, jqb.json.FALSE)
+}
+
+priv fn Compiler.branch_constants(mut c: Compiler, yes: u64, no: u64) {
+    let first = c.branch(.JumpFalse, 0, 0)
+    c.load_kind(yes)
+    let done = c.branch(.Jump, 0, 0)
+    c.land(first)
+    c.load_kind(no)
+    c.land(done)
+}
+
+/// `a // b`: every truthy output of `a`, or `b` when there is none.
+priv fn Compiler.alternative(mut c: Compiler, mut h: jqb.json.Heap, a: u32, b: u32) {
+    let found = c.slot()
+    c.emit(.Dup, 0, 0)
+    c.load_kind(jqb.json.FALSE)
+    c.emit(.Store, found, 0)
+    let fork = c.branch(.Fork, 0, 0)
+    c.gen(mut h, a)
+    let falsy = c.branch(.JumpFalse, 0, 0)
+    c.emit(.Dup, 0, 0)
+    c.load_kind(jqb.json.TRUE)
+    c.emit(.Store, found, 0)
+    let done = c.branch(.Jump, 0, 0)
+    c.land(falsy)
+    c.emit(.Backtrack, 0, 0)
+    c.land(fork)
+    c.emit(.Dup, 0, 0)
+    c.emit(.Load, found, 0)
+    let missing = c.branch(.JumpFalse, 0, 0)
+    c.emit(.Backtrack, 0, 0)
+    c.land(missing)
+    c.emit(.Pop, 0, 0)
+    c.gen(mut h, b)
+    c.land(done)
+}
+
+priv fn Compiler.fold(mut c: Compiler, mut h: jqb.json.Heap, n: Node) {
+    let steps = c.tree.nodes[n.c.to_u64()]
+    let state = c.slot()
+    c.emit(.Dup, 0, 0)
+    c.gen(mut h, steps.a)
+    c.emit(.Store, state, 0)
+    if n.kind == .Foreach {
+        c.emit(.Dup, 0, 0)
+        c.gen(mut h, n.a)
+        c.destructure(mut h, n.b)
+        c.emit(.Take, state, 0)
+        c.gen(mut h, steps.b)
+        c.emit(.Dup, 0, 0)
+        c.emit(.Store, state, 0)
+        if steps.c != NONE { c.gen(mut h, steps.c) }
+        return
+    }
+    let fork = c.branch(.Fork, 0, 0)
+    c.emit(.Dup, 0, 0)
+    c.gen(mut h, n.a)
+    c.destructure(mut h, n.b)
+    c.emit(.Take, state, 0)
+    c.gen(mut h, steps.b)
+    c.emit(.Store, state, 0)
+    c.emit(.Backtrack, 0, 0)
+    c.land(fork)
+    c.emit(.Take, state, 0)
+}
+
+/// Binds the value on top of the stack to a pattern list, leaving the names in scope.
+priv fn Compiler.destructure(mut c: Compiler, mut h: jqb.json.Heap, list: u32) {
+    let options = c.tree.items(list)
+    let sharing = std.mem.replace(mut c.sharing, if options.len() == 1 { NONE } else { list })
+    if options.len() == 1 {
+        let names: Vec<(u32, u32)> = []
+        let outer = c.scope
+        c.pattern(mut h, c.tree.nodes[options[0].to_u64()].a, .Store, mut names)
+        c.scope = outer
+        // jq binds the first store of a repeated name, so it must be the innermost here.
+        for i in 0..names.len() {
+            let (name, s) = names[names.len() - 1 - i]
+            c.bind(.Variable, name, 0, s, NONE)
+        }
+        c.sharing = sharing
+        return
+    }
+    // Every name of every option exists, and is null where its option did not set it.
+    let all: Vec<u32> = []
+    for o in options { c.pattern_names(c.tree.nodes[o.to_u64()].a, mut all) }
+    for name in all {
+        if c.find_variable(name, c.scope) == NONE || c.bindings[c.find_variable(name, c.scope).to_u64()].node != list {
+            let s = c.slot()
+            c.emit(.Dup, 0, 0)
+            c.load_kind(jqb.json.NULL)
+            c.emit(.Store, s, 0)
+            c.bind(.Variable, name, 0, s, list)
+        }
+    }
+    let done: Vec<u64> = []
+    for i in 0..options.len() {
+        let last = i + 1 == options.len()
+        let skip = if last { 0 } else { c.branch(.DestructureAlt, 0, 0) }
+        let names: Vec<(u32, u32)> = []
+        c.pattern(mut h, c.tree.nodes[options[i].to_u64()].a, if last { .Store } else { .StoreUndo }, mut names)
+        if !last {
+            done.push(c.branch(.Jump, 0, 0))
+            c.land(skip)
+        }
+    }
+    for at in done { c.land(at) }
+    c.sharing = sharing
+}
+
+priv fn Compiler.pattern_names(c: Compiler, pattern: u32, mut out: Vec<u32>) {
+    let p = c.tree.nodes[pattern.to_u64()]
+    if p.kind == .BindVar {
+        out.push(p.a)
+        return
+    }
+    for item in c.tree.items(p.a) {
+        let member = c.tree.nodes[item.to_u64()].a
+        if p.kind == .BindArray {
+            c.pattern_names(member, mut out)
+        } else {
+            let key = c.tree.nodes[member.to_u64()]
+            if key.d != NONE { out.push(key.d) }
+            if key.b != NONE { c.pattern_names(key.b, mut out) }
+        }
+    }
+}
+
+/// Stores into the existing binding for undoable stores and their last option, else a new slot.
+priv fn Compiler.store_name(mut c: Compiler, name: u32, code: Code, mut names: Vec<(u32, u32)>) {
+    let known = c.find_variable(name, c.scope)
+    let shared = known != NONE && c.sharing != NONE && c.bindings[known.to_u64()].node == c.sharing
+    let s = if shared { c.bindings[known.to_u64()].index } else { c.slot() }
+    names.push((name, s))
+    c.emit(code, s, 0)
+}
+
+priv fn Compiler.pattern(mut c: Compiler, mut h: jqb.json.Heap, pattern: u32, code: Code, mut names: Vec<(u32, u32)>) {
+    let p = c.tree.nodes[pattern.to_u64()]
+    if p.kind == .BindVar {
+        c.store_name(p.a, code, mut names)
+        return
+    }
+    let items = c.tree.items(p.a)
+    if p.kind == .BindArray {
+        // jq matches the last element first.
+        for k in 0..items.len() {
+            let i = items.len() - 1 - k
+            let index = c.constant(jqb.json.of_f64(i.to_f64()))
+            c.emit(.Dup, 0, 0)
+            c.emit(.Under, index, 0)
+            c.emit(.Index, 0, 0)
+            c.pattern(mut h, c.tree.nodes[items[i].to_u64()].a, code, mut names)
+        }
+    } else {
+        for item in items {
+            let key = c.tree.nodes[c.tree.nodes[item.to_u64()].a.to_u64()]
+            c.emit(.Dup, 0, 0)
+            c.sub(mut h, key.a)
+            c.emit(.Index, 0, 0)
+            if key.d != NONE {
+                if key.b != NONE { c.emit(.Dup, 0, 0) }
+                c.store_name(key.d, code, mut names)
+            }
+            if key.b != NONE { c.pattern(mut h, key.b, code, mut names) }
+        }
+    }
+    c.emit(.Pop, 0, 0)
+}
+
+priv fn Compiler.find_variable(c: Compiler, name: u32, from: u32) -> u32 {
+    let at = from
+    while at != NONE {
+        let b = c.bindings[at.to_u64()]
+        if b.kind == .Variable && c.tree.names[b.name.to_u64()] == c.tree.names[name.to_u64()] { return at }
+        at = b.outer
+    }
+    NONE
+}
+
+priv fn Compiler.variable(mut c: Compiler, mut h: jqb.json.Heap, name: u32, n: Node, code: Code) {
+    let at = c.find_variable(name, c.scope)
+    if at != NONE {
+        let b = c.bindings[at.to_u64()]
+        c.emit(code, b.index, c.depth - b.depth)
+        return
+    }
+    let text = c.tree.names[name.to_u64()].clone()
+    if c.imported_value(text) is .Some(v) {
+        let k = c.constant(v)
+        c.emit(.Const, k, 0)
+        return
+    }
+    if text == "ENV" {
+        let k = c.constant(c.env)
+        c.emit(.Const, k, 0)
+        return
+    }
+    let key = h.string(std.bytes.of_str(text))
+    let v = h.lookup(c.args, key)
+    if v.kind() == jqb.json.INVALID {
+        c.report("$$$text is not defined", n)
+        return
+    }
+    let k = c.constant(v)
+    c.emit(.Const, k, 0)
+}
+
+/// Registers a function to compile later and returns its number.
+pub fn Compiler.later(mut c: Compiler, node: u32, scope: u32, depth: u32, module: u32, limit: u32) -> u32 {
+    let id = c.functions.len().to_u32()
+    c.functions.push(Function { entry: 0, closures: 0, slots: 0 })
+    let def = c.tree.nodes[node.to_u64()]
+    c.names.push(if def.kind == .Def { c.tree.names[def.a.to_u64()].clone() } else { "@lambda" })
+    let holder = depth.to_u64() - 1
+    if holder >= c.waiting.len() {
+        c.waiting.reserve(holder + 1 - c.waiting.len())
+        while c.waiting.len() <= holder { c.waiting.push([]) }
+    }
+    if c.waiting[holder].len() == MOST_FUNCTIONS && !c.failed {
+        c.problems.push(([0, NONE], "jq: error: too many function parameters or local function definitions (max $MOST_FUNCTIONS)"))
+        c.failed = true
+    }
+    c.waiting[holder].push(Waiting { function: id, node, scope, depth, module, limit, plain: c.plain })
+    id
+}
+
+priv fn Compiler.call(mut c: Compiler, mut h: jqb.json.Heap, n: Node) {
+    let args = c.tree.items(n.b)
+    let name = c.tree.names[n.a.to_u64()].clone()
+    let at = c.scope
+    while at != NONE {
+        let b = c.bindings[at.to_u64()]
+        if b.kind != .Variable && b.arity.to_u64() == args.len() && c.tree.names[b.name.to_u64()] == name {
+            let level = c.depth - b.depth
+            if b.kind == .Parameter {
+                c.code.push(Ins { code: .Call, a: b.index, b: level, c: 0 })
+                return
+            }
+            if b.index == NONE {
+                let plain = std.mem.replace(mut c.plain, false)
+                b.index = c.later(b.node, at, b.depth + 1, c.module, c.limit)
+                c.plain = plain
+                c.bindings[at.to_u64()] = b
+            }
+            c.call_function(b.index, level, args)
+            return
+        }
+        at = b.outer
+    }
+    if c.module_function(name, args.len()) is .Some(f) {
+        c.call_function(f, ROOT, args)
+        return
+    }
+    if name == "_modify" && args.len() == 2 {
+        c.modify(mut h, args)
+        return
+    }
+    if name == "_assign" && args.len() == 2 {
+        c.assign(mut h, args)
+        return
+    }
+    if c.inline_builtin(mut h, name, args) { return }
+    let native = native_id(name, args.len())
+    if native != NONE {
+        let fast = FAST.contains(name)
+        if !fast || !c.plain {
+            let recording = if fast { c.branch(.Untracked, 0, 0) } else { 0 }
+            // The last argument varies slowest, so it runs first.
+            for i in 0..args.len() { c.sub(mut h, c.tree.nodes[args[args.len() - 1 - i].to_u64()].a) }
+            c.emit(.Native, native, args.len().to_u32())
+            if fast {
+                let after = c.branch(.Jump, 0, 0)
+                c.land(recording)
+                let plain = std.mem.replace(mut c.plain, true)
+                c.call_builtin(mut h, name, args)
+                c.plain = plain
+                c.land(after)
+            }
+            return
+        }
+    }
+    if c.call_builtin(mut h, name, args) { return }
+    c.report("$name/${args.len()} is not defined", n)
+}
+
+/// Calls the builtin jq defines in its own language, if there is one.
+pub fn Compiler.call_builtin(mut c: Compiler, mut h: jqb.json.Heap, name: str, args: Vec<u32>) -> bool {
+    for i in 0..BUILTINS.len() {
+        if BUILTINS[i].arity == args.len() && BUILTINS[i].name == name {
+            if c.builtins[i] == NONE {
+                let s = Source { name: "<builtin>", text: std.bytes.of_str(BUILTINS[i].source), errors: [] }
+                let program = parse(mut s, mut c.tree, mut h)
+                let list = c.tree.nodes[program.to_u64()].b
+                let def = c.tree.nodes[list.to_u64()].a
+                let plain = std.mem.replace(mut c.plain, false)
+                c.builtins[i] = c.later(def, NONE, 1, NONE, 0)
+                c.plain = plain
+            }
+            c.call_function(c.builtins[i], ROOT, args)
+            return true
+        }
+    }
+    false
+}
+
+priv fn Compiler.call_function(mut c: Compiler, function: u32, level: u32, args: Vec<u32>) {
+    let found: Vec<Ins> = []
+    for a in args {
+        let body = c.tree.nodes[a.to_u64()].a
+        let id = c.later(body, c.scope, c.depth + 1, c.module, c.limit)
+        found.push(Ins { code: .Arg, a: id, b: 0, c: 1 })
+    }
+    c.code.push(Ins { code: .Call, a: function, b: level, c: args.len().to_u32() * 2 + 1 })
+    for i in found { c.code.push(i) }
+}
+
+/// Compiles in place an argument that jq compiles as a function, so its errors come after those
+/// of the body around it.
+pub fn Compiler.argument(mut c: Compiler, mut h: jqb.json.Heap, node: u32) {
+    let place = c.place.clone()
+    let failed = c.failed
+    c.place.push(1)
+    c.place.push(if c.module == 0 { NONE } else { c.module })
+    c.place.push(node)
+    c.gen(mut h, node)
+    c.place = place
+    c.failed = failed
+}
+
+/// Builtins compiled in place: those jq writes in bytecode, and small ones that only wrap their
+/// argument. Answers whether `name` was one of them.
+priv fn Compiler.inline_builtin(mut c: Compiler, mut h: jqb.json.Heap, name: str, args: Vec<u32>) -> bool {
+    let first = if args.is_empty() { NONE } else { c.tree.nodes[args[0].to_u64()].a }
+    if args.is_empty() {
+        if name == "empty" {
+            c.emit(.Backtrack, 0, 0)
+            return true
+        }
+        if name == "not" {
+            c.branch_constants(jqb.json.FALSE, jqb.json.TRUE)
+            return true
+        }
+        return false
+    }
+    if args.len() == 1 {
+        if name == "path" {
+            c.emit(.PathBegin, 0, 0)
+            c.argument(mut h, first)
+            c.emit(.PathEnd, 0, 0)
+            return true
+        }
+        if name == "map" {
+            c.emit(.Dup, 0, 0)
+            let empty = c.constant(jqb.json.of_range(jqb.json.ARRAY, 0, 0))
+            c.emit(.Const, empty, 0)
+            let s = c.slot()
+            c.emit(.Store, s, 0)
+            let fork = c.branch(.Fork, 0, 0)
+            c.emit(.Each, 0, 0)
+            c.argument(mut h, first)
+            c.emit(.Append, s, 0)
+            c.emit(.Backtrack, 0, 0)
+            c.land(fork)
+            c.emit(.Take, s, 0)
+            return true
+        }
+        if name == "select" {
+            c.emit(.Dup, 0, 0)
+            let quiet = c.never_steps(first)
+            if !quiet { c.emit(.NestIn, 0, 0) }
+            c.argument(mut h, first)
+            if !quiet { c.emit(.NestOut, 0, 0) }
+            let no = c.branch(.PopFalse, 0, 0)
+            let done = c.branch(.Jump, 0, 0)
+            c.land(no)
+            c.emit(.Backtrack, 0, 0)
+            c.land(done)
+            return true
+        }
+        if name == "last" {
+            let last = c.slot()
+            let none = c.slot()
+            c.emit(.Dup, 0, 0)
+            c.load_kind(jqb.json.NULL)
+            c.emit(.Store, last, 0)
+            c.emit(.Dup, 0, 0)
+            c.load_kind(jqb.json.TRUE)
+            c.emit(.Store, none, 0)
+            let fork = c.branch(.Fork, 0, 0)
+            c.argument(mut h, first)
+            c.emit(.Dup, 0, 0)
+            c.emit(.Store, last, 0)
+            c.load_kind(jqb.json.FALSE)
+            c.emit(.Store, none, 0)
+            c.emit(.Backtrack, 0, 0)
+            c.land(fork)
+            c.emit(.Take, none, 0)
+            let some = c.branch(.JumpFalse, 0, 0)
+            c.emit(.Backtrack, 0, 0)
+            c.land(some)
+            c.emit(.Take, last, 0)
+            return true
+        }
+        return name == "range" && c.inline_range(mut h, NONE, first)
+    }
+    name == "range" && args.len() == 2 && c.inline_range(mut h, first, c.tree.nodes[args[1].to_u64()].a)
+}
+
+/// `range(from; to)`, or `range(to)` when `from` is [[NONE]].
+priv fn Compiler.inline_range(mut c: Compiler, mut h: jqb.json.Heap, from: u32, to: u32) -> bool {
+    let start = c.slot()
+    let current = c.slot()
+    c.emit(.Dup, 0, 0)
+    if from == NONE {
+        let zero = c.constant(jqb.json.of_f64(0.0))
+        c.emit(.Const, zero, 0)
+    } else {
+        c.argument(mut h, from)
+    }
+    c.emit(.Store, start, 0)
+    if from == NONE { c.emit(.SubBegin, 0, 0) }
+    c.argument(mut h, to)
+    if from == NONE {
+        c.emit(.SubEnd, 0, 0)
+        c.emit(.Pop, 0, 0)
+    }
+    c.emit(.Dup, 0, 0)
+    c.emit(.Load, start, 0)
+    c.emit(.Store, current, 0)
+    c.emit(.Range, current, 0)
+    true
+}

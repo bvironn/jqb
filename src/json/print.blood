@@ -1,0 +1,199 @@
+/// JSON output in jq's compact, indented, sorted, ASCII and colored forms.
+namespace jqb.json
+
+/// How values are written. Colors follow kind order, with the object key color last.
+pub struct Style {
+    /// Whether members go on their own lines, indented by `indent` spaces or one tab per level.
+    pub pretty: bool,
+    pub indent: u64,
+    pub tab: bool,
+    pub sorted: bool,
+    pub ascii: bool,
+    pub color: bool,
+    pub colors: Vec<str>,
+    pub newline: str,
+}
+
+pub const RESET: str = "\x1b[0m"
+
+pub fn default_colors() -> Vec<str> {
+    ["\x1b[0;90m", "\x1b[0;39m", "\x1b[0;39m", "\x1b[0;39m", "\x1b[0;32m", "\x1b[1;39m", "\x1b[1;39m", "\x1b[1;34m"]
+}
+
+@derive(Copy)
+priv struct Frame {
+    priv at: u64,
+    priv left: u64,
+    priv object: bool,
+}
+
+priv fn push_unicode_escape(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    out.push_hex(unit.to_u64(), 4, .Lower)
+}
+
+/// Writes a quoted string whose bytes are valid UTF-8.
+pub fn push_quoted(mut out: std.bytes.Bytes, d: [u8], ascii: bool) {
+    out.push_byte('"')
+    let at: u64 = 0
+    let n = d.len()
+    while at < n {
+        let stop = if ascii { at } else { find_special(d, at, n) }
+        if stop > at { out.push_bytes(d[at..stop]) }
+        at = stop
+        if at >= n { break }
+        let c = d[at]
+        if c >= 0x80 {
+            let step = utf8_step(d, at, n).to_u64()
+            let cp: u32 = if step == 2 { (c & 0x1f).to_u32() } else if step == 3 { (c & 0x0f).to_u32() } else { (c & 7).to_u32() }
+            for i in 1..step { cp = (cp << 6) | (d[at + i] & 0x3f).to_u32() }
+            if cp > 0xffff {
+                cp -= 0x10000
+                push_unicode_escape(mut out, 0xd800 | (cp >> 10))
+                cp = 0xdc00 | (cp & 0x3ff)
+            }
+            push_unicode_escape(mut out, cp)
+            at += step
+            continue
+        }
+        at += 1
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 9 { out.push_str("\\t") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else if c < 0x20 || c == 0x7f { push_unicode_escape(mut out, c.to_u32()) }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+@inline
+priv fn push_text(mut out: std.bytes.Bytes, h: Heap, v: Val, ascii: bool) {
+    if v.is_plain() && !ascii {
+        out.push_byte('"')
+        out.push_bytes(h.bytes(v))
+        out.push_byte('"')
+    } else {
+        push_quoted(mut out, h.bytes(v), ascii)
+    }
+}
+
+@inline
+priv fn push_break(mut out: std.bytes.Bytes, style: Style, level: u64) {
+    if !style.pretty { return }
+    out.push_str(style.newline)
+    let n = if style.tab { level } else { level * style.indent }
+    let c: u8 = if style.tab { '\t' } else { ' ' }
+    for _ in 0..n { out.push_byte(c) }
+}
+
+/// Copies an object's pairs to the end of the cells in key order.
+priv fn sorted_pairs(mut h: Heap, v: Val) -> u64 {
+    let order: Vec<u64> = []
+    for i in 0..v.size() { order.push(v.bits + 2 * i) }
+    order.sort_by() { (a: u64, b: u64) -> Ordering => std.bytes.cmp(h.bytes(h.cells[a]), h.bytes(h.cells[b])) }
+    let at = h.cells.len()
+    for from in order {
+        let key = h.cells[from]
+        let value = h.cells[from + 1]
+        h.cells.push(key)
+        h.cells.push(value)
+    }
+    at
+}
+
+/// Appends `root` in `style`. Uses an explicit stack, so depth never exhausts the thread's stack.
+pub fn push_value(mut out: std.bytes.Bytes, mut h: Heap, root: Val, style: Style) {
+    let pretty = style.pretty
+    let frames: Vec<Frame> = []
+    let v = root
+    loop {
+        let kind = v.kind()
+        if style.color { out.push_str(style.colors[kind - 1]) }
+        let opened = false
+        if frames.len() > MAX_DEPTH {
+            out.push_str("<skipped: too deep>")
+        } else if kind == STRING {
+            push_text(mut out, h, v, style.ascii)
+        } else if kind == NUMBER {
+            let x = std.f64.from_bits(v.bits)
+            if v.is_literal() {
+                out.push_bytes(h.bytes(v))
+            } else if style.color && x != x {
+                // jq prints NaN by printing `null` inside the number, so both kinds add their color.
+                out.push_str(style.colors[NULL - 1])
+                out.push_str("null")
+                out.push_str(RESET)
+            } else {
+                push_f64(mut out, x)
+            }
+        } else if kind == ARRAY {
+            if v.size() == 0 {
+                out.push_str("[]")
+            } else {
+                out.push_byte('[')
+                frames.push(Frame { at: v.bits, left: v.size(), object: false })
+                opened = true
+            }
+        } else if kind == OBJECT {
+            if v.size() == 0 {
+                out.push_str("{}")
+            } else {
+                out.push_byte('{')
+                let at = if style.sorted { sorted_pairs(mut h, v) } else { v.bits }
+                frames.push(Frame { at, left: v.size(), object: true })
+                opened = true
+            }
+        } else if kind == TRUE {
+            out.push_str("true")
+        } else if kind == FALSE {
+            out.push_str("false")
+        } else {
+            out.push_str("null")
+        }
+        if style.color && !opened { out.push_str(RESET) }
+        // Move to the next member, closing containers that ran out.
+        loop {
+            if frames.is_empty() { return }
+            let top = frames.len() - 1
+            let object = frames[top].object
+            let shade = if object { OBJECT } else { ARRAY }
+            if frames[top].left == 0 {
+                push_break(mut out, style, top)
+                if style.color { out.push_str(style.colors[shade - 1]) }
+                out.push_byte(if object { '}' } else { ']' })
+                if style.color { out.push_str(RESET) }
+                frames.truncate(top)
+                continue
+            }
+            if !opened {
+                if style.color { out.push_str(style.colors[shade - 1]) }
+                out.push_byte(',')
+            }
+            if style.color { out.push_str(RESET) }
+            push_break(mut out, style, top + 1)
+            let at = frames[top].at
+            frames[top].left = frames[top].left - 1
+            if object {
+                if style.color { out.push_str(style.colors[7]) }
+                push_text(mut out, h, h.cells[at], style.ascii)
+                if style.color {
+                    out.push_str(RESET)
+                    out.push_str(style.colors[shade - 1])
+                }
+                out.push_byte(':')
+                if style.color { out.push_str(RESET) }
+                if pretty { out.push_byte(' ') }
+                v = h.cells[at + 1]
+                frames[top].at = at + 2
+            } else {
+                v = h.cells[at]
+                frames[top].at = at + 1
+            }
+            break
+        }
+    }
+}

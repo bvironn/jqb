@@ -1,0 +1,81 @@
+/// Runs fixed and generated regular expressions through both binaries, thousands per process.
+///
+/// Usage: `regex REFERENCE CANDIDATE WORK_DIR CASES.jsonl SEED COUNT`. Each case is a JSON array of a
+/// text, a pattern and flags.
+namespace jqb.differ
+
+priv const ATOMS: Vec<str> = [
+    "a", "b", "c", "ab", ".", "é", "\\w", "\\d", "\\s", "\\W", "[ab]", "[^a]", "[a-c]", "[^b-c]", "\\b", "\\B", "^", "$", "\\A", "\\z", "\\Z",
+    "\\1", "\\2", "\\k<n>", "(?i)", "(?-i)", "\\G", "\\K", "\\R", "\\X", "x", "1", " ", "\\x61", "[[:alpha:]]", "\\p{Lu}", "B", "[A-C]", "\\n", "é+", "[é-ü]",
+]
+priv const OPENS: Vec<str> = ["(", "(?:", "(?<n>", "(?=", "(?!", "(?<=", "(?<!", "(?>", "(?i:", "(?s:", "(?(1)"]
+priv const REPEATS: Vec<str> = ["*", "+", "?", "*?", "+?", "??", "*+", "++", "{2}", "{1,2}", "{0,2}?", "{2,}", "{1}", "{0}"]
+priv const LETTERS: Vec<str> = ["a", "b", "c", "a", "b", "A", "B", "1", " ", "\n", "é", "É", "ß", "x", "\r\n", "aa", "ab"]
+
+priv fn push_pattern(mut out: str, mut r: std.rand.Rng, depth: u64) {
+    for i in 0..1 + r.below(3) {
+        let _ = i
+        if depth > 0 && r.below(3) == 0 {
+            out.push(OPENS[r.below(OPENS.len())])
+            push_pattern(mut out, mut r, depth - 1)
+            if r.below(3) == 0 {
+                out.push("|")
+                push_pattern(mut out, mut r, depth - 1)
+            }
+            out.push(")")
+        } else {
+            out.push(ATOMS[r.below(ATOMS.len())])
+        }
+        if r.below(3) == 0 { out.push(REPEATS[r.below(REPEATS.len())]) }
+    }
+    if r.below(8) == 0 {
+        out.push("|")
+        out.push(ATOMS[r.below(ATOMS.len())])
+    }
+}
+
+pub fn jqb.differ.regex.main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 6 {
+        std.sys.Stdio.eprintln("usage: regex REFERENCE CANDIDATE WORK_DIR CASES.jsonl SEED COUNT")
+        return 2
+    }
+    std.sys.Fs.make_dir_all(args[2])?
+    let lines = std.sys.Fs.read_text(args[3])?.lines()
+    let r = std.rand.seeded(std.num.parse_u64(args[4])?)
+    for _ in 0..std.num.parse_u64(args[5])? {
+        let text = ""
+        for _ in 0..r.below(9) { text.push(LETTERS[r.below(LETTERS.len())]) }
+        let pattern = ""
+        push_pattern(mut pattern, mut r, 2)
+        let flags: str = ["", "g", "gi", "g", "gx", "gn", "gl", "gp"][r.below(8)]
+        lines.push("[${std.json.encode(text)},${std.json.encode(pattern)},${std.json.encode(flags)}]")
+    }
+    let path = std.path.join(args[2], "regex.jsonl")
+    let program = std.path.join(args[2], "regex.jq")
+    let body = std.text.join(lines, "\n")
+    std.sys.write_text(path, body)?
+    std.sys.write_text(program, r"[.] | .[0] as [$s,$r,$f] | try ($s | [match($r;$f)]) catch .")?
+    let commands: Vec<std.sys.Command> = []
+    for b in 0..2 {
+        let c = std.sys.command(args[b])
+        c.args = ["-c", "-f", program.clone(), path.clone()]
+        c.timeout_ns = 300_000_000_000
+        commands.push(c)
+    }
+    let results = std.sys.run_capture_batch(commands, 2)?
+    let left = std.text.from_utf8_lossy(results[0].stdout).lines()
+    let right = std.text.from_utf8_lossy(results[1].stdout).lines()
+    let failed: u64 = 0
+    for i in 0..lines.len() {
+        let a: str = if i < left.len() { left[i].clone() } else { "missing" }
+        let b: str = if i < right.len() { right[i].clone() } else { "missing" }
+        if a != b {
+            failed += 1
+            if failed <= 40 { std.sys.Stdio.write_out("MISMATCH ${i + 1} ${lines[i]}\n  $a\n  $b\n")? }
+        }
+    }
+    let total = lines.len()
+    std.sys.Stdio.write_out("${total - failed} of $total expressions match, $failed mismatch\n")?
+    if failed == 0 { 0 } else { 1 }
+}

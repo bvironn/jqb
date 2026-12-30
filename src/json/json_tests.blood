@@ -1,0 +1,52 @@
+/// Checks that the fast parser, the diagnosis and the printer agree with jq's documented forms.
+namespace jqb.json
+
+priv fn round_trip(text: str) -> str {
+    let h = Heap.new()
+    h.text.push_str(text)
+    let end = h.text.len()
+    let p = Parser.new(h, 0, end)
+    let style = Style { pretty: false, indent: 0, tab: false, sorted: false, ascii: false, color: false, colors: [], newline: "\n" }
+    let out = std.bytes.Bytes.new()
+    loop {
+        match p.next(mut h) {
+            .Value { value } => {
+                push_value(mut out, mut h, value, style)
+                out.push_byte(' ')
+            },
+            .End => { return out.into_str_lossy() },
+            .Bad => {
+                out.push_str(diagnose(mut h, 0, end))
+                return out.into_str_lossy()
+            },
+        }
+    }
+}
+
+test "number literals keep their digits" {
+    assert round_trip("1.000 007 5. .5 1e2 0.0000001 1e1000 100000000000000000000000001")
+        == "1.000 7 5 0.5 1E+2 1E-7 1E+1000 100000000000000000000000001 "
+}
+
+test "a repeated key keeps its place and takes the last value" {
+    assert round_trip("{\"a\":1,\"b\":2,\"a\":3}") == "{\"a\":3,\"b\":2} "
+}
+
+test "a literal before a stray delimiter is discarded" {
+    assert round_trip("1}") == "Unmatched '}' at line 1, column 2"
+}
+
+test "errors name the line and column" {
+    assert round_trip("[1,\n2 3]") == "Expected separator between values at line 2, column 4"
+    assert round_trip("[\"\\ud800\"]") == "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 9"
+    assert round_trip("[1") == "Unfinished JSON term at EOF at line 1, column 2"
+}
+
+test "computed doubles use jq's exponent rules" {
+    let out = std.bytes.Bytes.new()
+    for x in [1e17f64, 1e18, 0.0001, 0.00001, 1.5e300, -0.0, 3.25, 1e-7] {
+        push_f64(mut out, x)
+        out.push_byte(' ')
+    }
+    assert out.into_str_lossy() == "1e+17 1e+18 0.0001 1e-05 1.5e+300 -0 3.25 1e-07 "
+}

@@ -1,0 +1,225 @@
+/// The filter lexer, following `src/lexer.l`. Tokens are the grammar's symbol numbers.
+namespace jqb.filter
+
+pub const T_END: u64 = 0
+pub const T_ERROR: u64 = 1
+pub const T_INVALID: u64 = 3
+pub const T_IDENT: u64 = 4
+pub const T_FIELD: u64 = 5
+pub const T_BINDING: u64 = 6
+pub const T_LITERAL: u64 = 7
+pub const T_FORMAT: u64 = 8
+pub const T_QQ_START: u64 = 42
+pub const T_QQ_TEXT: u64 = 43
+pub const T_INTERP_START: u64 = 44
+pub const T_INTERP_END: u64 = 45
+pub const T_QQ_END: u64 = 46
+
+/// Symbol names as syntax errors show them, by symbol number.
+pub const TOKEN_NAMES: [str; 70] = [
+    "end of file", "error", "invalid token", "INVALID_CHARACTER", "IDENT", "FIELD", "BINDING", "LITERAL", "FORMAT", "..",
+    "%=", "==", "!=", "//", "as", "def", "module", "import", "include", "if", "then", "else", "elif", "reduce", "foreach",
+    "end", "and", "or", "try", "catch", "label", "break", "$$__loc__", "|=", "+=", "-=", "*=", "/=", "//=", "<=", ">=", "?//",
+    "QQSTRING_START", "QQSTRING_TEXT", "QQSTRING_INTERP_START", "QQSTRING_INTERP_END", "QQSTRING_END", "FUNCDEF",
+    "'|'", "','", "'='", "'<'", "'>'", "'+'", "'-'", "'*'", "'/'", "'%'", "NONOPT", "'?'", "'.'", "'['", "';'", "':'", "'('",
+    "')'", "']'", "'{'", "'}'", "'$$'",
+]
+
+/// The source, the read position and the last matched range. Errors at the end of input point at
+/// that range, whitespace included, as they do in jq.
+pub struct Lexer {
+    pub src: Vec<u8>,
+    pub at: u64,
+    pub start: u64,
+    pub end: u64,
+    /// Open brackets, with `"` for a string and `i` for an interpolation.
+    priv states: Vec<u8>,
+}
+
+pub fn Lexer.new(src: [u8]) -> Lexer {
+    Lexer { src: src.to_vec(), at: 0, start: 0, end: 0, states: [] }
+}
+
+priv fn starts_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn in_name(c: u8) -> bool { starts_name(c) || (c >= '0' && c <= '9') }
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The byte at `i`, or 0 past the end.
+@inline
+priv fn Lexer.peek(l: Lexer, i: u64) -> u8 { if i < l.src.len() { l.src[i] } else { 0 } }
+
+priv fn Lexer.name_end(l: Lexer, from: u64) -> u64 {
+    let i = from
+    while in_name(l.peek(i)) { i += 1 }
+    i
+}
+
+/// The end of `a::b::c` at `from`, or `from` when no name starts there.
+priv fn Lexer.path_end(l: Lexer, from: u64) -> u64 {
+    if !starts_name(l.peek(from)) { return from }
+    let i = l.name_end(from)
+    while l.peek(i) == ':' && l.peek(i + 1) == ':' && starts_name(l.peek(i + 2)) { i = l.name_end(i + 2) }
+    i
+}
+
+/// The end of a number at `from`, or `from` when there is none.
+priv fn Lexer.number_end(l: Lexer, from: u64) -> u64 {
+    let i = from
+    while digit(l.peek(i)) { i += 1 }
+    if i > from {
+        if l.peek(i) == '.' {
+            i += 1
+            while digit(l.peek(i)) { i += 1 }
+        }
+    } else {
+        if l.peek(i) != '.' || !digit(l.peek(i + 1)) { return from }
+        i += 1
+        while digit(l.peek(i)) { i += 1 }
+    }
+    if l.peek(i) == 'e' || l.peek(i) == 'E' {
+        let e = i + 1
+        if l.peek(e) == '+' || l.peek(e) == '-' { e += 1 }
+        if digit(l.peek(e)) {
+            while digit(l.peek(e)) { e += 1 }
+            i = e
+        }
+    }
+    i
+}
+
+priv fn Lexer.take(mut l: Lexer, token: u64, size: u64) -> u64 {
+    l.start = l.at
+    l.at += size
+    l.end = l.at
+    token
+}
+
+priv fn Lexer.skip_comment(mut l: Lexer) {
+    l.take(0, 1)
+    while l.at < l.src.len() {
+        let c = l.peek(l.at)
+        if c == '\n' {
+            l.take(0, 1)
+            return
+        }
+        if c == '\r' && l.peek(l.at + 1) == '\n' {
+            l.take(0, 2)
+            return
+        }
+        let n: u64 = 1
+        if c == '\\' {
+            if l.peek(l.at + 1) == '\\' || l.peek(l.at + 1) == '\n' { n = 2 }
+            else if l.peek(l.at + 1) == '\r' && l.peek(l.at + 2) == '\n' { n = 3 }
+        }
+        l.take(0, n)
+    }
+}
+
+priv fn Lexer.string_token(mut l: Lexer) -> u64 {
+    let c = l.peek(l.at)
+    if c == '"' {
+        l.states.truncate(l.states.len() - 1)
+        return l.take(T_QQ_END, 1)
+    }
+    if c == '\\' && l.peek(l.at + 1) == '(' {
+        l.states.push('i')
+        return l.take(T_INTERP_START, 2)
+    }
+    let i = l.at
+    if c == '\\' {
+        while l.peek(i) == '\\' && i + 1 < l.src.len() && l.src[i + 1] != '(' {
+            if l.src[i + 1] == 'u' {
+                i += 2
+                let n: u64 = 0
+                while n < 4 && in_name(l.peek(i)) && l.peek(i) != '_' {
+                    i += 1
+                    n += 1
+                }
+            } else {
+                i += 2
+            }
+        }
+        return if i == l.at { l.take(T_INVALID, 1) } else { l.take(T_QQ_TEXT, i - l.at) }
+    }
+    while i < l.src.len() && l.src[i] != '"' && l.src[i] != '\\' { i += 1 }
+    l.take(T_QQ_TEXT, i - l.at)
+}
+
+/// The next token. Its text is `src[start..end]`.
+pub fn Lexer.next(mut l: Lexer) -> u64 {
+    loop {
+        if l.at >= l.src.len() { return T_END }
+        if l.states.len() > 0 && l.states[l.states.len() - 1] == '"' { return l.string_token() }
+        let c = l.src[l.at]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            let i = l.at
+            while l.peek(i) == ' ' || l.peek(i) == '\n' || l.peek(i) == '\t' || l.peek(i) == '\r' { i += 1 }
+            l.take(0, i - l.at)
+            continue
+        }
+        if c == '#' {
+            l.skip_comment()
+            continue
+        }
+        return l.symbol(c)
+    }
+}
+
+priv fn Lexer.symbol(mut l: Lexer, c: u8) -> u64 {
+    let n = l.peek(l.at + 1)
+    let nn = l.peek(l.at + 2)
+    if starts_name(c) {
+        let end = l.path_end(l.at)
+        let word = l.src.view_range(l.at, end)
+        let token = T_IDENT
+        for k in 14..32 {
+            if word == std.bytes.of_str(TOKEN_NAMES[k]) { token = k }
+        }
+        return l.take(token, end - l.at)
+    }
+    let number = l.number_end(l.at)
+    if number > l.at { return l.take(T_LITERAL, number - l.at) }
+    if c == '.' {
+        if starts_name(n) { return l.take(T_FIELD, l.name_end(l.at + 1) - l.at) }
+        return if n == '.' { l.take(9, 2) } else { l.take(60, 1) }
+    }
+    if c == '$' {
+        let end = l.path_end(l.at + 1)
+        if end == l.at + 1 { return l.take(69, 1) }
+        let token: u64 = if l.src.view_range(l.at, end) == b"$__loc__" { 32 } else { T_BINDING }
+        return l.take(token, end - l.at)
+    }
+    if c == '"' {
+        l.states.push(c)
+        return l.take(T_QQ_START, 1)
+    }
+    if c == '(' || c == '[' || c == '{' {
+        l.states.push(c)
+        return l.take(if c == '(' { 64 } else if c == '[' { 61 } else { 67 }, 1)
+    }
+    if c == ')' || c == ']' || c == '}' {
+        let open: u8 = if l.states.is_empty() { 0 } else { l.states[l.states.len() - 1] }
+        let token: u64 = if c == ')' && open == '(' { 65 } else if c == ')' && open == 'i' { T_INTERP_END }
+            else if c == ']' && open == '[' { 66 } else if c == '}' && open == '{' { 68 } else { T_INVALID }
+        if token != T_INVALID { l.states.truncate(l.states.len() - 1) }
+        return l.take(token, 1)
+    }
+    if c == '@' {
+        let end = l.name_end(l.at + 1)
+        return if end > l.at + 1 { l.take(T_FORMAT, end - l.at) } else { l.take(T_INVALID, 1) }
+    }
+    if c == '/' && n == '/' { return if nn == '=' { l.take(38, 3) } else { l.take(13, 2) } }
+    if c == '?' { return if n == '/' && nn == '/' { l.take(41, 3) } else { l.take(59, 1) } }
+    if n == '=' {
+        let token: u64 = if c == '!' { 12 } else if c == '=' { 11 } else if c == '|' { 33 } else if c == '+' { 34 }
+            else if c == '-' { 35 } else if c == '*' { 36 } else if c == '/' { 37 } else if c == '%' { 10 }
+            else if c == '<' { 39 } else if c == '>' { 40 } else { 0 }
+        if token != 0 { return l.take(token, 2) }
+    }
+    let token: u64 = if c == '|' { 48 } else if c == ',' { 49 } else if c == '=' { 50 } else if c == '<' { 51 }
+        else if c == '>' { 52 } else if c == '+' { 53 } else if c == '-' { 54 } else if c == '*' { 55 }
+        else if c == '/' { 56 } else if c == '%' { 57 } else if c == ';' { 62 } else if c == ':' { 63 } else { T_INVALID }
+    l.take(token, 1)
+}

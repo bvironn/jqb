@@ -1,0 +1,103 @@
+/// The Windows C runtime, which jq also calls: dates follow the user's locale and time zone, and
+/// mathematical functions round alike.
+namespace jqb.filter
+
+/// `struct tm`.
+@repr(C)
+@derive(Copy)
+pub struct Tm {
+    pub sec: i32,
+    pub min: i32,
+    pub hour: i32,
+    pub mday: i32,
+    pub mon: i32,
+    pub year: i32,
+    pub wday: i32,
+    pub yday: i32,
+    pub isdst: i32,
+}
+
+/// `struct _timespec64`.
+@repr(C)
+@derive(Copy)
+pub struct TimeSpec {
+    pub seconds: i64,
+    pub nanoseconds: i32,
+    pub pad: i32,
+}
+
+pub shareable extern service Crt {
+    fn set_locale(category: i32, @ptr name: [u8]) -> Option<std.ffi.Ptr<u8>> = "setlocale"
+    fn locale_info(name: u64, what: u32, @ptr mut out: [u32], size: i32) -> i32 = "GetLocaleInfoEx"
+    fn on_invalid(handler: std.ffi.CFn<fn(u64, u64, u64, u32, u64) -> ()>) -> u64 = "_set_thread_local_invalid_parameter_handler"
+    @c_symbol("jqb_ignore_invalid")
+    fn ignore_invalid() -> std.ffi.CFn<fn(u64, u64, u64, u32, u64) -> ()>
+    fn format_time(mut out: [u8], @ptr format: [u8], tm: Tm) -> u64 = "strftime"
+    fn utc_seconds(mut tm: Tm) -> i64 = "_mkgmtime64"
+    fn local_seconds(mut tm: Tm) -> i64 = "_mktime64"
+    fn utc(mut tm: Tm, mut seconds: i64) -> i32 = "_gmtime64_s"
+    fn local(mut tm: Tm, mut seconds: i64) -> i32 = "_localtime64_s"
+    fn full_path(@ptr mut out: [u8], @ptr path: [u8], size: u64) -> Option<std.ffi.MutPtr<u8>> = "_fullpath"
+    fn standard_handle(which: u32) -> u64 = "GetStdHandle"
+    fn console_mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode"
+    fn set_console_mode(handle: u64, mode: u32) -> i32 = "SetConsoleMode"
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "_open"
+    fn read(file: i32, @ptr mut into: [u8], size: u32) -> i32 = "_read"
+    fn file_size(file: i32) -> i64 = "_filelengthi64"
+    fn close(file: i32) -> i32 = "_close"
+    fn set_mode(file: i32, mode: i32) -> i32 = "_setmode"
+    fn is_space(c: i32) -> i32 = "isspace"
+    fn is_alphanumeric(c: i32) -> i32 = "isalnum"
+    fn now(mut t: TimeSpec, base: i32) -> i32 = "_timespec64_get"
+    fn zone_name(mut size: u64, mut name: [u8], which: i32) -> i32 = "_get_tzname"
+    fn acos(x: f64) -> f64 = "acos"
+    fn acosh(x: f64) -> f64 = "acosh"
+    fn asin(x: f64) -> f64 = "asin"
+    fn asinh(x: f64) -> f64 = "asinh"
+    fn atan(x: f64) -> f64 = "atan"
+    fn atanh(x: f64) -> f64 = "atanh"
+    fn cbrt(x: f64) -> f64 = "cbrt"
+    fn cos(x: f64) -> f64 = "cos"
+    fn cosh(x: f64) -> f64 = "cosh"
+    fn erf(x: f64) -> f64 = "erf"
+    fn erfc(x: f64) -> f64 = "erfc"
+    fn exp(x: f64) -> f64 = "exp"
+    fn exp2(x: f64) -> f64 = "exp2"
+    fn expm1(x: f64) -> f64 = "expm1"
+    fn log(x: f64) -> f64 = "log"
+    fn log10(x: f64) -> f64 = "log10"
+    fn log1p(x: f64) -> f64 = "log1p"
+    fn log2(x: f64) -> f64 = "log2"
+    fn logb(x: f64) -> f64 = "logb"
+    fn sin(x: f64) -> f64 = "sin"
+    fn sinh(x: f64) -> f64 = "sinh"
+    fn tan(x: f64) -> f64 = "tan"
+    fn tanh(x: f64) -> f64 = "tanh"
+    fn tgamma(x: f64) -> f64 = "tgamma"
+    fn j0(x: f64) -> f64 = "_j0"
+    fn j1(x: f64) -> f64 = "_j1"
+    fn y0(x: f64) -> f64 = "_y0"
+    fn y1(x: f64) -> f64 = "_y1"
+    fn atan2(x: f64, y: f64) -> f64 = "atan2"
+    fn fdim(x: f64, y: f64) -> f64 = "fdim"
+    fn fmod(x: f64, y: f64) -> f64 = "fmod"
+    fn hypot(x: f64, y: f64) -> f64 = "hypot"
+    fn nextafter(x: f64, y: f64) -> f64 = "nextafter"
+    fn pow(x: f64, y: f64) -> f64 = "pow"
+    fn remainder(x: f64, y: f64) -> f64 = "remainder"
+    fn jn(n: i32, x: f64) -> f64 = "_jn"
+    fn yn(n: i32, x: f64) -> f64 = "_yn"
+    fn ldexp(x: f64, e: i32) -> f64 = "ldexp"
+    fn frexp(x: f64, mut e: i32) -> f64 = "frexp"
+    fn modf(x: f64, mut whole: f64) -> f64 = "modf"
+}
+
+/// Lets the C runtime report a bad argument instead of ending the process, as in jq's build.
+@c_fn("jqb_ignore_invalid")
+pub fn ignore_invalid(_expression: u64, _function: u64, _file: u64, _line: u32, _reserved: u64) {}
+
+/// Turns on escape sequences for the console at `handle`; answers whether it is one that has them.
+pub fn enable_colors(handle: u64) -> bool needs { Crt } {
+    let mode: u32 = 0
+    Crt.console_mode(handle, mut mode) != 0 && Crt.set_console_mode(handle, mode | 4) != 0
+}
