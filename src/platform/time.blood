@@ -1,0 +1,154 @@
+/// Calendar calls. Formatting is the C library's, so names follow the user's locale where they do in jq.
+namespace jqb.platform
+
+/// `LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER`
+priv const LOCALE_ANSI_PAGE: u32 = 0x20001004
+
+/// Prepares the C library as jq's `main` does.
+pub fn start_dates() needs { C } {
+    match std.os.target() {
+        .Windows => {
+            let _ = C.on_invalid(C.ignore_invalid())
+            // jq runs with the ANSI code page of the locale, while Blood programs declare UTF-8.
+            let page: [u32; 1] = [0]
+            let _ = C.locale_info(0, LOCALE_ANSI_PAGE, mut page, 2)
+            let name: str = if page[0] == 0 { "" } else { ".${page[0]}" }
+            let _ = C.set_locale_windows(0, zero_ended(std.bytes.of_str(name)))
+        },
+        .MacOs => { let _ = C.set_locale_macos(0, b"\0") },
+        // jq for Linux carries a static C library whose dates stay in the C locale whatever the user's is.
+        _ => {},
+    }
+}
+
+/// What jq calls `gmtime` and `localtime` in its messages.
+pub fn call_name(name: str) -> str { if std.os.target() is .Windows { name.clone() } else { "$name()" } }
+
+/// Breaks down `seconds` in the local time zone or in UTC; `.None` when they are out of range.
+pub fn broken_down(seconds: i64, local: bool) -> Option<Tm> needs { C } {
+    let tm = NO_TIME
+    let t = seconds
+    let done = if std.os.target() is .Windows {
+        (if local { C.local_windows(mut tm, mut t) } else { C.utc_windows(mut tm, mut t) }) == 0
+    } else {
+        // `localtime_r` need not look at `TZ` by itself.
+        if local { C.load_zone_unix() }
+        (if local { C.local_unix(mut t, mut tm) } else { C.utc_unix(mut t, mut tm) }) != 0
+    }
+    if done { .Some(tm) } else { .None }
+}
+
+/// `timegm`
+pub fn utc_seconds(mut tm: Tm) -> i64 needs { C } {
+    if std.os.target() is .Windows { C.utc_seconds_windows(mut tm) } else { C.utc_seconds_unix(mut tm) }
+}
+
+/// Completes a time read from an array as jq's `jv2tm` does.
+pub fn complete(mut tm: Tm, local: bool) needs { C } {
+    if local {
+        tm.isdst = -1
+        let _ = if std.os.target() is .Windows { C.local_seconds_windows(mut tm) } else { C.local_seconds_unix(mut tm) }
+    } else if !(std.os.target() is .Windows) {
+        let _ = C.utc_seconds_unix(mut tm)
+    }
+}
+
+/// `strftime` into `out`: how many bytes, or 0 when they do not fit. `zone` is the user's `TZ`.
+pub fn format_time(mut out: Vec<u8>, format: [u8], tm: Tm, local: bool, zone: Option<str>) -> u64 needs { C } {
+    let wanted = zero_ended(format)
+    if std.os.target() is .MacOs {
+        // Apple's `strftime` takes the zone from the environment, so jq changes it around the call.
+        if !local { let _ = C.set_variable(b"TZ\0", b"UTC\0", 1) }
+        let n = C.format_time(mut out, wanted, tm)
+        if !local {
+            let _ = match zone { .Some(z) => C.set_variable(b"TZ\0", zero_ended(std.bytes.of_str(z)), 1), .None => C.unset_variable(b"TZ\0") }
+        }
+        return n
+    }
+    C.format_time(mut out, wanted, tm)
+}
+
+/// Seconds since the epoch.
+pub fn now() -> f64 needs { C } {
+    let t = Moment { seconds: 0, fraction: 0, pad: 0 }
+    if std.os.target() is .Windows {
+        let _ = C.now_windows(mut t, 1)
+        t.fraction = t.fraction / 1000
+    } else {
+        let _ = C.now_unix(mut t, 0)
+    }
+    t.seconds.to_f64() + t.fraction.to_f64() / 1000000.0
+}
+
+/// Whether `strptime` is the C library's. Windows has none, and jq brings its own there.
+pub fn has_strptime() -> bool { !(std.os.target() is .Windows) }
+
+/// `strptime` over all of `text`: the time and how much was read, or `.None` when it does not match.
+pub fn parse_time(text: [u8], format: [u8]) -> Option<(Tm, u64)> needs { C } {
+    if std.os.target() is .Windows { return .None }
+    let d = zero_ended(text)
+    let tm = NO_TIME
+    tm.wday = 8
+    tm.yday = 367
+    let ignored = NO_TIME
+    // An empty format answers where the text starts.
+    let start = C.parse_time(d, b"\0", mut ignored)
+    let end = C.parse_time(d, zero_ended(format), mut tm)
+    if end == 0 { return .None }
+    let dated = tm.mday != 0 && tm.mon >= 0 && tm.mon <= 11
+    let apple = std.os.target() is .MacOs
+    if apple || (tm.wday == 8 && dated) { tm.wday = weekday(tm) }
+    if apple || (tm.yday == 367 && dated) { tm.yday = day_of_year(tm) }
+    .Some((tm, end - start))
+}
+
+/// Whether jq's own `strptime` moves day 366 of a common year to the next year, as its source says. The
+/// compiler of the x86-64 build left that step out.
+pub fn moves_day_366() -> bool needs { C } { is_arm() }
+
+/// The day of the week by Gauss's rule, as jq computes it.
+pub fn weekday(tm: Tm) -> i32 {
+    let century = (1900 + tm.year) / 100
+    let year = (1900 + tm.year) % 100
+    if tm.mon < 2 { year -= 1 }
+    let mon = tm.mon - 1
+    if mon < 1 { mon += 12 }
+    let day = (tm.mday + (2.6 * mon.to_f64() - 0.2).floor().to_i32() + year + (year.to_f64() / 4.0).floor().to_i32()
+        + (century.to_f64() / 4.0).floor().to_i32() - 2 * century) % 7
+    if day < 0 { day + 7 } else { day }
+}
+
+priv const MONTH_DAYS: [i32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+
+/// The day of the year, as jq computes it.
+priv fn day_of_year(tm: Tm) -> i32 {
+    let year = 1900 + tm.year
+    let leap = tm.mon > 1 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)
+    let mon = (if tm.mon < 0 { -tm.mon } else { tm.mon }) % 12
+    MONTH_DAYS[mon.to_u64()] + (if leap { 1 } else { 0 }) + tm.mday - 1
+}
+
+/// Whether the text of `d` from `from` on starts with one of the time zone's names, and where that name ends.
+pub fn named_zone(d: [u8], from: u64) -> Option<u64> needs { C } {
+    if !(std.os.target() is .Windows) { return .None }
+    C.load_zone_windows()
+    for which in 0i32..2 {
+        let name = Vec.filled<u8>(256, 0)
+        let size: u64 = 0
+        if C.zone_name(mut size, mut name, which) == 0 {
+            name.truncate(std.bytes.find_byte(name, 0, name.len(), 0))
+            let same = from + name.len() <= d.len()
+            for k in 0..name.len() { if same && ascii_lower(d[from + k]) != ascii_lower(name[k]) { same = false } }
+            if same { return .Some(from + name.len()) }
+        }
+    }
+    .None
+}
+
+pub fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// `isspace` in the current locale.
+pub fn is_space(c: u8) -> bool needs { C } { C.is_space(c.to_i32()) != 0 }
+
+/// `isalnum` in the current locale.
+pub fn is_alphanumeric(c: u8) -> bool needs { C } { C.is_alphanumeric(c.to_i32()) != 0 }

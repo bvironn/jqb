@@ -1,0 +1,202 @@
+/// The steps of each C library's `qsort`. They show only when the order is not a real one, as with NaN,
+/// which jq sorts before everything, itself included.
+namespace jqb.platform
+
+/// Sorts `d` by `compare`, never equal for two different elements, as the reference's `qsort` does.
+pub fn sort_like_c(mut d: Vec<u64>, compare: (u64, u64) -> i64) {
+    match std.os.target() {
+        .Windows => sort_like_ucrt(mut d, compare),
+        .MacOs => sort_like_bsd(mut d, 0, d.len().to_i64(), 2 * (63 - d.len().leading_zeros().to_i64()), compare),
+        _ => merge_sort(mut d, compare),
+    }
+}
+
+/// glibc 2.39
+priv fn merge_sort(mut d: Vec<u64>, compare: (u64, u64) -> i64) {
+    if d.len() < 2 { return }
+    let half = d.len() / 2
+    let left = d.slice(0, half)
+    let right = d.slice(half, d.len())
+    merge_sort(mut left, compare)
+    merge_sort(mut right, compare)
+    let i: u64 = 0
+    let j: u64 = 0
+    for k in 0..d.len() {
+        if j == right.len() || (i < left.len() && compare(left[i], right[j]) <= 0) {
+            d[k] = left[i]
+            i += 1
+        } else {
+            d[k] = right[j]
+            j += 1
+        }
+    }
+}
+
+priv fn exchange(mut d: Vec<u64>, i: i64, k: i64) {
+    let x = d[i.to_u64()]
+    d[i.to_u64()] = d[k.to_u64()]
+    d[k.to_u64()] = x
+}
+
+/// Which of three places holds the middle element.
+priv fn median(d: Vec<u64>, a: i64, b: i64, c: i64, compare: (u64, u64) -> i64) -> i64 {
+    let (x, y, z) = (d[a.to_u64()], d[b.to_u64()], d[c.to_u64()])
+    if compare(x, y) < 0 {
+        if compare(y, z) < 0 { b } else if compare(x, z) < 0 { c } else { a }
+    } else {
+        if compare(y, z) > 0 { b } else if compare(x, z) < 0 { a } else { c }
+    }
+}
+
+/// Insertion sort of `n` elements from `a`. Gives up, answering false, after `most` exchanges.
+priv fn insert_all(mut d: Vec<u64>, a: i64, n: i64, most: i64, compare: (u64, u64) -> i64) -> bool {
+    let swaps: i64 = 0
+    for m in a + 1..a + n {
+        let l = m
+        while l > a && compare(d[(l - 1).to_u64()], d[l.to_u64()]) > 0 {
+            exchange(mut d, l, l - 1)
+            swaps += 1
+            if swaps > most { return false }
+            l -= 1
+        }
+    }
+    true
+}
+
+/// Apple's libc, after the quicksort of Bentley and McIlroy: `n` elements from `a`.
+priv fn sort_like_bsd(mut d: Vec<u64>, a: i64, n: i64, depth: i64, compare: (u64, u64) -> i64) {
+    if depth <= 0 {
+        heap_sort(mut d, a, n, compare)
+        return
+    }
+    if n <= 7 {
+        let _ = insert_all(mut d, a, n, std.i64.MAX, compare)
+        return
+    }
+    let l = a
+    let m = a + n / 2
+    let h = a + n - 1
+    if n > 40 {
+        let s = n / 8
+        l = median(d, l, l + s, l + 2 * s, compare)
+        m = median(d, m - s, m, m + s, compare)
+        h = median(d, h - 2 * s, h - s, h, compare)
+    }
+    exchange(mut d, a, median(d, l, m, h, compare))
+    let b = a + 1
+    let c = a + n - 1
+    let moved = false
+    loop {
+        while b <= c && compare(d[b.to_u64()], d[a.to_u64()]) <= 0 { b += 1 }
+        while b <= c && compare(d[c.to_u64()], d[a.to_u64()]) >= 0 { c -= 1 }
+        if b > c { break }
+        exchange(mut d, b, c)
+        moved = true
+        b += 1
+        c -= 1
+    }
+    // The pivot goes between the two parts.
+    exchange(mut d, a, b - 1)
+    if !moved && insert_all(mut d, a, n, 1 + n / 4, compare) { return }
+    if b - 1 - a > 1 { sort_like_bsd(mut d, a, b - 1 - a, depth - 1, compare) }
+    if a + n - b > 1 { sort_like_bsd(mut d, b, a + n - b, depth - 1, compare) }
+}
+
+/// Apple's fallback when quicksort goes too deep: `n` elements from `a`.
+priv fn heap_sort(mut d: Vec<u64>, a: i64, n: i64, compare: (u64, u64) -> i64) {
+    // Places count from 1 here, as in the original.
+    let base = a - 1
+    for back in 0..n / 2 {
+        let i = n / 2 - back
+        loop {
+            let j = i * 2
+            if j > n { break }
+            if j < n && compare(d[(base + j).to_u64()], d[(base + j + 1).to_u64()]) < 0 { j += 1 }
+            if compare(d[(base + j).to_u64()], d[(base + i).to_u64()]) <= 0 { break }
+            exchange(mut d, base + i, base + j)
+            i = j
+        }
+    }
+    let left = n
+    while left > 1 {
+        let k = d[(base + left).to_u64()]
+        d[(base + left).to_u64()] = d[(base + 1).to_u64()]
+        left -= 1
+        let i: i64 = 1
+        loop {
+            let j = i * 2
+            if j > left { break }
+            if j < left && compare(d[(base + j).to_u64()], d[(base + j + 1).to_u64()]) < 0 { j += 1 }
+            d[(base + i).to_u64()] = d[(base + j).to_u64()]
+            i = j
+        }
+        loop {
+            let j = i
+            i = j / 2
+            if j == 1 || compare(k, d[(base + i).to_u64()]) < 0 {
+                d[(base + j).to_u64()] = k
+                break
+            }
+            d[(base + j).to_u64()] = d[(base + i).to_u64()]
+        }
+    }
+}
+
+/// The Universal C Runtime of Windows.
+priv fn sort_like_ucrt(mut d: Vec<u64>, compare: (u64, u64) -> i64) {
+    let work: Vec<(i64, i64)> = [(0, d.len().to_i64() - 1)]
+    while work.len() > 0 {
+        let (low, high) = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        let size = high - low + 1
+        if size <= 8 {
+            while high > low {
+                let most = low
+                for p in low + 1..high + 1 { if compare(d[p.to_u64()], d[most.to_u64()]) > 0 { most = p } }
+                exchange(mut d, most, high)
+                high -= 1
+            }
+            continue
+        }
+        let mid = low + size / 2
+        if compare(d[low.to_u64()], d[mid.to_u64()]) > 0 { exchange(mut d, low, mid) }
+        if compare(d[low.to_u64()], d[high.to_u64()]) > 0 { exchange(mut d, low, high) }
+        if compare(d[mid.to_u64()], d[high.to_u64()]) > 0 { exchange(mut d, mid, high) }
+        let left = low
+        let right = high
+        loop {
+            if mid > left {
+                left += 1
+                while left < mid && compare(d[left.to_u64()], d[mid.to_u64()]) <= 0 { left += 1 }
+            }
+            if mid <= left {
+                left += 1
+                while left <= high && compare(d[left.to_u64()], d[mid.to_u64()]) <= 0 { left += 1 }
+            }
+            right -= 1
+            while right > mid && compare(d[right.to_u64()], d[mid.to_u64()]) > 0 { right -= 1 }
+            if right < left { break }
+            exchange(mut d, left, right)
+            if mid == right { mid = left }
+        }
+        right += 1
+        if mid < right {
+            right -= 1
+            while right > mid && compare(d[right.to_u64()], d[mid.to_u64()]) == 0 { right -= 1 }
+        }
+        if mid >= right {
+            right -= 1
+            while right > low && compare(d[right.to_u64()], d[mid.to_u64()]) == 0 { right -= 1 }
+        }
+        // The smaller part goes first, so it is pushed last.
+        let first = (low, right)
+        let second = (left, high)
+        if right - low >= high - left {
+            if low < right { work.push(first) }
+            if left < high { work.push(second) }
+        } else {
+            if left < high { work.push(second) }
+            if low < right { work.push(first) }
+        }
+    }
+}

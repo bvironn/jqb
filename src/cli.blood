@@ -2,8 +2,6 @@
 namespace jqb
 
 priv const VERSION: str = "1.8.2"
-/// What the reference reports for its own build, which programs can read as `$JQ_BUILD_CONFIGURATION`.
-priv const BUILD: str = "--disable-docs --with-oniguruma=builtin --disable-shared --enable-static --enable-all-static 'CFLAGS=-O2 -pthread -fstack-protector-all -Wl,--stack,8388608' LDFLAGS=-s"
 
 priv const USAGE: str = r##"jq - commandline JSON processor [version 1.8.2]
 
@@ -72,9 +70,16 @@ Named arguments are also available as $ARGS.named[], while
 positional arguments are available as $ARGS.positional[].
 "##
 
+/// The line of an option that jq has everywhere but describes only where streams have a text mode.
+priv const BINARY_HELP: str = "  -b, --binary              open input/output streams in binary mode;\n"
+
+priv fn help() -> str { if platform.text_mode() { "$USAGE$OPTIONS_HELP" } else { "$USAGE${OPTIONS_HELP.replace(BINARY_HELP, "")}" } }
+
 pub struct Cli {
     priv program: Option<str>,
+    /// The inputs as text, and as the bytes that name them.
     priv files: Vec<str>,
+    priv paths: Vec<std.bytes.Bytes>,
     priv positional: json.Val,
     priv named: json.Val,
     priv libraries: Vec<str>,
@@ -91,6 +96,8 @@ pub struct Cli {
     priv color: bool,
     priv plain: bool,
     priv listing: bool,
+    /// Whether standard output is a terminal, which shows each line at once.
+    priv console: bool,
 }
 
 /// How reading the command line ended before running: text for a stream, and the exit status.
@@ -126,8 +133,8 @@ priv fn indent_of(text: str) -> Option<i64> {
     if n < -1 || n > 7 { .None } else { .Some(n) }
 }
 
-/// Reads the arguments into `c`, or answers why jq would stop right away.
-pub fn Cli.parse(mut c: Cli, mut h: json.Heap, args: Vec<str>) -> Option<Stop> needs { std.sys.Fs } {
+/// Reads the arguments, whose bytes are `raw`, into `c`, or answers why jq would stop right away.
+pub fn Cli.parse(mut c: Cli, mut h: json.Heap, args: Vec<str>, raw: Vec<std.bytes.Bytes>) -> Option<Stop> needs { platform.C, std.sys.Fs } {
     let strings = false
     let values = false
     let done = false
@@ -147,6 +154,7 @@ pub fn Cli.parse(mut c: Cli, mut h: json.Heap, args: Vec<str>) -> Option<Stop> n
                 c.positional = h.append(c.positional, v)
             } else {
                 c.files.push(a)
+                c.paths.push(raw[i].clone())
             }
             i += 1
             continue
@@ -256,9 +264,9 @@ pub fn Cli.parse(mut c: Cli, mut h: json.Heap, args: Vec<str>) -> Option<Stop> n
                 }
                 i += 2
             }
-            else if name == "help" { return .Some(Stop { out: "$USAGE$OPTIONS_HELP", err: "", status: 0 }) }
+            else if name == "help" { return .Some(Stop { out: help(), err: "", status: 0 }) }
             else if name == "version" { return .Some(Stop { out: "jq-$VERSION\n", err: "", status: 0 }) }
-            else if name == "build-configuration" { return .Some(Stop { out: "$BUILD\n", err: "", status: 0 }) }
+            else if name == "build-configuration" { return .Some(Stop { out: "${platform.build_configuration()}\n", err: "", status: 0 }) }
             else if long { return .Some(refuse("jq: Unknown option --$name")) }
             else { return .Some(refuse("jq: Unknown option -${names[k - 1]}")) }
         }

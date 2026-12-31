@@ -32,6 +32,8 @@ pub struct Input {
     pub troubled: bool,
     /// Standard input is `-`.
     priv names: Vec<str>,
+    /// The bytes that name each file, unless there is only standard input.
+    priv paths: Vec<std.bytes.Bytes>,
     /// Why each file could not be opened, or empty.
     priv problems: Vec<str>,
     priv binary: bool,
@@ -82,14 +84,11 @@ priv const MOST_ROOM: i64 = 4294967296
 /// What pipes hand over at a time when they are full.
 priv const PIPE: u64 = 4096
 
-/// `_O_BINARY`
-priv const OPEN_BINARY: i32 = 0x8000
-
-/// The inputs `names`, none of them read yet.
-pub fn Input.new(h: jqb.json.Heap, names: Vec<str>, mode: InputMode, binary: bool) -> Input {
+/// The inputs `names`, found at `paths`, none of them read yet.
+pub fn Input.new(h: jqb.json.Heap, names: Vec<str>, paths: Vec<std.bytes.Bytes>, mode: InputMode, binary: bool) -> Input {
     let start = h.text.len()
     Input {
-        error: "", failures: 0, messages: std.bytes.Bytes.new(), troubled: false, names: names.clone(), problems: [], binary, mode, next_file: 0,
+        error: "", failures: 0, messages: std.bytes.Bytes.new(), troubled: false, names: names.clone(), paths: paths.clone(), problems: [], binary, mode, next_file: 0,
         open: -1, complete: names.is_empty(), buffer: [], held: [], brief: false, expected: 0, segments: [], start, end: start, begun: false, line: 1, column: 0, lead: 0,
         clean: true, parser: jqb.json.Parser.waiting(start), scanner: .None, broken: .None, malformed_mark: false, done: false, slurped: [],
         needed: start, value_at: start, opened: 0, read_to: start, lines: 0,
@@ -99,7 +98,7 @@ pub fn Input.new(h: jqb.json.Heap, names: Vec<str>, mode: InputMode, binary: boo
 /// The text at the end of the heap, from `start`, as a piece of the file `name` that starts
 /// after `lines` lines and `column` bytes.
 pub fn Input.piece(h: jqb.json.Heap, start: u64, name: str, mode: InputMode, lines: u64, column: u64) -> Input {
-    let n = Input.new(h, [], mode, true)
+    let n = Input.new(h, [], [], mode, true)
     n.start = start
     n.end = h.text.len()
     n.needed = start
@@ -147,7 +146,7 @@ pub fn Input.rest(mut h: jqb.json.Heap, text: [u8], name: str, mode: InputMode, 
 pub fn Input.value_start(n: Input) -> u64 { n.value_at - n.start }
 /// Reads the next value, or everything at once when slurping. `idle` tells that no value from
 /// before is in use, so the text can move.
-pub fn Input.read(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.Step needs { Crt, std.sys.Fs } {
+pub fn Input.read(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.Step needs { jqb.platform.C, std.sys.Fs } {
     if !n.mode.slurp { return n.one(mut h, idle) }
     if n.done { return .End }
     if n.mode.raw {
@@ -176,7 +175,7 @@ priv fn Input.text(n: Input, mut h: jqb.json.Heap, from: u64, to: u64) -> jqb.js
 }
 
 /// Checks the start of the text for a byte order mark once enough of it is there.
-priv fn Input.begin(mut n: Input, mut h: jqb.json.Heap) needs { Crt, std.sys.Fs } {
+priv fn Input.begin(mut n: Input, mut h: jqb.json.Heap) needs { jqb.platform.C, std.sys.Fs } {
     n.begun = true
     if n.mode.raw { return }
     let mark: u64 = 0
@@ -197,7 +196,7 @@ priv fn Input.begin(mut n: Input, mut h: jqb.json.Heap) needs { Crt, std.sys.Fs 
     }
 }
 
-priv fn Input.one(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.Step needs { Crt, std.sys.Fs } {
+priv fn Input.one(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.Step needs { jqb.platform.C, std.sys.Fs } {
     if !n.begun { n.begin(mut h) }
     if n.mode.raw { return n.raw_line(mut h, idle) }
     if n.malformed_mark {
@@ -221,7 +220,7 @@ priv fn Input.one(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.St
     .Bad
 }
 
-priv fn Input.parsed(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.Step needs { Crt, std.sys.Fs } {
+priv fn Input.parsed(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.Step needs { jqb.platform.C, std.sys.Fs } {
     loop {
         let from = n.parser.at
         n.value_at = from
@@ -258,7 +257,7 @@ priv fn Input.parsed(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json
     }
 }
 
-priv fn Input.raw_line(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.Step needs { Crt, std.sys.Fs } {
+priv fn Input.raw_line(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.json.Step needs { jqb.platform.C, std.sys.Fs } {
     loop {
         let from = n.parser.at
         let stop = std.bytes.find_byte(h.text.view_of(), from, n.end, '\n')
@@ -276,29 +275,29 @@ priv fn Input.raw_line(mut n: Input, mut h: jqb.json.Heap, idle: bool) -> jqb.js
 }
 
 /// Opens the next file, or notes why it cannot.
-priv fn Input.open_next(mut n: Input) needs { Crt, std.sys.Fs } {
+priv fn Input.open_next(mut n: Input) needs { jqb.platform.C, std.sys.Fs } {
     let name = n.names[n.next_file].clone()
     let problem = ""
     if name == "-" {
-        let _ = Crt.set_mode(0, OPEN_BINARY)
+        jqb.platform.use_raw_input()
         n.open = 0
     } else {
-        let path = name.clone()
-        path.push("\0")
-        n.open = Crt.open(std.bytes.of_str(path), OPEN_BINARY)
-        if n.open < 0 {
-            problem = match read_file(name) { .Ok(_) => "Unknown error", .Err(why) => why }
-            n.troubled = true
+        match jqb.platform.open(n.paths[n.next_file]) {
+            .Ok(file) => { n.open = file },
+            .Err(why) => {
+                problem = "Could not open file $name: $why"
+                n.troubled = true
+            },
         }
     }
-    if n.open > 0 { n.expected = std.num.clamp(Crt.file_size(n.open), 0, MOST_ROOM).to_u64() }
+    if n.open > 0 { n.expected = std.num.clamp(jqb.platform.file_size(n.open), 0, MOST_ROOM).to_u64() }
     n.problems.push(problem)
     n.segments.push(Segment { file: n.next_file, start: n.end, end: n.end })
     n.next_file += 1
 }
 
 /// Reads until it is worth looking again at the value that starts at the parser's place.
-priv fn Input.grow(mut n: Input, mut h: jqb.json.Heap, idle: bool) needs { Crt, std.sys.Fs } {
+priv fn Input.grow(mut n: Input, mut h: jqb.json.Heap, idle: bool) needs { jqb.platform.C, std.sys.Fs } {
     // What is there is parsed again, so the window must grow much faster than it did.
     let size = 8 * (n.end - n.parser.at)
     loop {
@@ -308,7 +307,7 @@ priv fn Input.grow(mut n: Input, mut h: jqb.json.Heap, idle: bool) needs { Crt, 
 }
 
 /// Reads more input onto the window's end, or learns that there is none.
-priv fn Input.fill(mut n: Input, mut h: jqb.json.Heap, idle: bool) needs { Crt, std.sys.Fs } {
+priv fn Input.fill(mut n: Input, mut h: jqb.json.Heap, idle: bool) needs { jqb.platform.C, std.sys.Fs } {
     n.make_room(mut h, idle)
     if n.open < 0 {
         if n.next_file == n.names.len() {
@@ -322,21 +321,29 @@ priv fn Input.fill(mut n: Input, mut h: jqb.json.Heap, idle: bool) needs { Crt, 
         return
     }
     if n.buffer.is_empty() { n.buffer.resize_u8(READ, 0) }
-    let got = Crt.read(n.open, mut n.buffer, READ.to_u32())
-    if got <= 0 {
-        if n.open > 0 { let _ = Crt.close(n.open) }
+    let count = match jqb.platform.read(n.open, mut n.buffer) {
+        .Ok(got) => got,
+        .Err(why) => {
+            // jq reports this without the name, once it gets to the end of what it read.
+            n.problems[n.next_file - 1] = why
+            n.troubled = true
+            if n.opened == n.segments.len() { n.report(n.next_file - 1) }
+            0
+        },
+    }
+    if count == 0 {
+        if n.open > 0 { jqb.platform.close(n.open) }
         n.open = -1
         n.brief = true
         return
     }
-    let count = got.to_u64()
     n.brief = count % PIPE != 0
     let data = std.mem.replace(mut n.buffer, Vec.new<u8>())
     let ended = n.append(mut h, data.view_range(0, count), false)
     n.buffer = data
     if ended {
         // Ctrl-Z ends the file; what follows is never read.
-        if n.open > 0 { let _ = Crt.close(n.open) }
+        if n.open > 0 { jqb.platform.close(n.open) }
         n.open = -1
     }
 }
@@ -349,7 +356,7 @@ priv fn Input.append(mut n: Input, mut h: jqb.json.Heap, d: [u8], last: bool) ->
     h.text.push_bytes(held)
     let ended = false
     // `-b` only reaches standard input: jq always opens files as text.
-    let binary = n.binary && n.open == 0
+    let binary = !jqb.platform.text_mode() || (n.binary && n.open == 0)
     if binary || last {
         h.text.push_bytes(d)
     } else {
@@ -357,7 +364,7 @@ priv fn Input.append(mut n: Input, mut h: jqb.json.Heap, d: [u8], last: bool) ->
         // A carriage return held back meets its line feed only now.
         if held.len() > 0 && held[held.len() - 1] == '\r' && d[0] == '\n' { h.text.truncate(line - 1) }
         ended = std.bytes.find_byte(d, 0, d.len(), 0x1a) < d.len()
-        append_text_mode(mut h.text, d)
+        jqb.platform.append_text(mut h.text, d)
     }
     let end = h.text.len()
     if !last {
@@ -469,6 +476,12 @@ pub fn Input.follow(mut n: Input, c: jqb.json.Collector) {
 /// The start of the window, or of the text whose lines are not counted yet.
 priv fn Input.first_needed(n: Input) -> u64 { std.num.min(n.start, n.read_to) }
 
+/// Notes the problem of a file once jq would have met it.
+priv fn Input.report(mut n: Input, file: u64) {
+    n.failures += 1
+    n.messages.push_str("jq: error: ${n.problems[file]}\n")
+}
+
 /// Replays jq's reads up to the last value: it opens files as it reaches them and counts lines.
 /// The last chunk waits when its end is not in the window yet.
 pub fn Input.catch_up(mut n: Input, h: jqb.json.Heap) {
@@ -489,16 +502,13 @@ pub fn Input.catch_up(mut n: Input, h: jqb.json.Heap) {
         let s = n.segments[n.opened]
         n.read_to = s.start
         n.lines = 0
-        if !n.problems[s.file].is_empty() {
-            n.failures += 1
-            n.messages.push_str("jq: error: Could not open file ${n.names[s.file]}: ${n.problems[s.file]}\n")
-        }
+        if !n.problems[s.file].is_empty() { n.report(s.file) }
         n.opened += 1
     }
 }
 
 /// Reads as much as jq has when it reports a position, and counts its lines.
-pub fn Input.settle(mut n: Input, mut h: jqb.json.Heap) needs { Crt, std.sys.Fs } {
+pub fn Input.settle(mut n: Input, mut h: jqb.json.Heap) needs { jqb.platform.C, std.sys.Fs } {
     loop {
         n.catch_up(h)
         if n.complete || !n.begun || (n.opened > 0 && n.read_to >= n.needed) { return }

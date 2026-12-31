@@ -41,34 +41,6 @@ pub fn Linker.new(move main: Source) -> Linker {
     Linker { modules: [Module { source: main, imports: [], definitions: [], functions: [], loading: true }], errors: [] }
 }
 
-/// The path without its last component, as `dirname` answers.
-pub fn directory_of(path: str) -> str {
-    let d = std.bytes.of_str(path)
-    let end = d.len()
-    while end > 1 && (d[end - 1] == '/' || d[end - 1] == '\\') { end -= 1 }
-    while end > 0 && d[end - 1] != '/' && d[end - 1] != '\\' { end -= 1 }
-    if end == 0 { return if d.len() > 1 && d[1] == ':' { "${path[0..2].clone()}." } else { "." } }
-    // A root keeps its separator.
-    let from = end
-    while end > 1 && (d[end - 1] == '/' || d[end - 1] == '\\') { end -= 1 }
-    if end > 0 && d[end - 1] == ':' { end = from }
-    path[0..end].clone()
-}
-
-/// The absolute form of `path`, or `path` itself when it is too long.
-pub fn full_path(path: str) -> str needs { Crt } {
-    let name = path.clone()
-    name.push("\0")
-    let out = Vec.filled<u8>(260, 0)
-    if Crt.full_path(mut out, std.bytes.of_str(name), 260).is_none() { return path.clone() }
-    std.text.from_utf8_lossy(out.view_range(0, std.bytes.find_byte(out, 0, out.len(), 0)))
-}
-
-priv fn is_relative(path: str) -> bool {
-    let d = std.bytes.of_str(path)
-    !(d.len() > 0 && d[0] == '\\') && !(d.len() > 1 && d[1] == ':')
-}
-
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
 
 /// Why `name` cannot name a module, if so.
@@ -86,7 +58,7 @@ priv fn refused_name(name: str) -> Option<str> {
 }
 
 /// Looks for module `name` in `search`; relative directories start at `origin` when there is one.
-priv fn Paths.find(p: Paths, name: str, search: Vec<str>, suffix: str, origin: Option<str>) -> Result<str, str> needs { Crt, std.sys.Fs } {
+priv fn Paths.find(p: Paths, name: str, search: Vec<str>, suffix: str, origin: Option<str>) -> Result<str, str> needs { jqb.platform.C, std.sys.Fs } {
     if refused_name(name) is .Some(why) { return .Err(why) }
     let homeless = ""
     let parts = name.split("/")
@@ -104,13 +76,13 @@ priv fn Paths.find(p: Paths, name: str, search: Vec<str>, suffix: str, origin: O
         }
         if dir.starts_with("$$ORIGIN/") {
             dir = "${p.binary}/${dir[8..dir.len()]}"
-        } else if dir != "." && is_relative(dir) {
+        } else if dir != "." && jqb.platform.is_relative(dir) {
             if origin is .Some(from) { dir = "$from/$dir" }
         }
         if dir.is_empty() { continue }
         let tries: Vec<str> = ["$dir/$name$suffix", "$dir/$name/jq/main$suffix", "$dir/$name/$base$suffix"]
         for t in tries {
-            let path = full_path(t)
+            let path = jqb.platform.full_path(t)
             if exists(path) { return .Ok(path) }
         }
     }
@@ -162,7 +134,7 @@ priv fn request(mut h: jqb.json.Heap, v: jqb.json.Val, paths: Paths) -> Request 
 }
 
 /// Loads what the `Program` node of the main program imports, and `~/.jq` when it exists.
-pub fn Linker.program(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, program: u32, paths: Paths) needs { Crt, std.sys.Fs } {
+pub fn Linker.program(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, program: u32, paths: Paths) needs { jqb.platform.C, std.sys.Fs } {
     if !l.dependencies(mut t, mut h, 0, t.nodes[program.to_u64()].a, paths.program, paths) { return }
     if paths.home is .Some(home) {
         let r = Request { name: "", alias: "", data: false, raw: false, optional: true, search: [home.clone()] }
@@ -171,7 +143,7 @@ pub fn Linker.program(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, program:
 }
 
 /// Imports a list for `module`. Answers false when jq gives up on the rest.
-priv fn Linker.dependencies(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, module: u64, list: u32, origin: str, paths: Paths) -> bool needs { Crt, std.sys.Fs } {
+priv fn Linker.dependencies(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, module: u64, list: u32, origin: str, paths: Paths) -> bool needs { jqb.platform.C, std.sys.Fs } {
     let items = t.items(list)
     // The last import comes first, so it wins over earlier ones.
     for k in 0..items.len() {
@@ -182,7 +154,7 @@ priv fn Linker.dependencies(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, mo
     true
 }
 
-priv fn Linker.import(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, module: u64, r: Request, origin: str, paths: Paths) -> bool needs { Crt, std.sys.Fs } {
+priv fn Linker.import(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, module: u64, r: Request, origin: str, paths: Paths) -> bool needs { jqb.platform.C, std.sys.Fs } {
     let path = match paths.find(r.name, r.search, if r.data { ".json" } else { ".jq" }, .Some(origin.clone())) {
         .Ok(found) => found,
         .Err(why) => {
@@ -210,8 +182,8 @@ priv fn Linker.import(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, module: 
 }
 
 /// Loads a library and what it imports, and answers its module, or [[NONE]] when it is unusable.
-priv fn Linker.load(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, path: str, optional: bool, paths: Paths) -> u32 needs { Crt, std.sys.Fs } {
-    let data = match read_file(path) {
+priv fn Linker.load(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, path: str, optional: bool, paths: Paths) -> u32 needs { jqb.platform.C, std.sys.Fs } {
+    let data = match jqb.platform.read_file(path) {
         .Ok(d) => d,
         .Err(why) => {
             if !optional { l.errors.push("jq: error loading data file $path: Could not open $path: $why\n") }
@@ -231,7 +203,7 @@ priv fn Linker.load(mut l: Linker, mut t: Tree, mut h: jqb.json.Heap, path: str,
     let functions = Vec.filled<u32>(definitions.len(), NONE)
     l.modules.push(Module { source: s, imports: [], definitions, functions, loading: true })
     let before = l.errors.len()
-    let _ = l.dependencies(mut t, mut h, id, node.a, directory_of(path), paths)
+    let _ = l.dependencies(mut t, mut h, id, node.a, jqb.platform.directory_of(path), paths)
     l.modules[id].loading = false
     if l.errors.len() > before { NONE } else { id.to_u32() }
 }
@@ -246,11 +218,11 @@ priv fn parse_library(mut s: Source, mut t: Tree, mut h: jqb.json.Heap) -> u32 {
 }
 
 /// `modulemeta`: the metadata of a module with its imports and functions.
-pub fn Machine.module_metadata(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val needs { Crt, std.sys.Fs } {
+pub fn Machine.module_metadata(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val needs { jqb.platform.C, std.sys.Fs } {
     if v.kind() != jqb.json.STRING { return m.h.fail_with("modulemeta input module name must be a string") }
     let path = match m.paths.find(text_of(m.h, v), m.paths.search, ".jq", .None) { .Ok(found) => found, .Err(why) => { return m.h.fail_with(why) } }
     let nothing = jqb.json.of_kind(jqb.json.NULL)
-    let data = match read_file(path) { .Ok(d) => d, .Err(_) => { return nothing } }
+    let data = match jqb.platform.read_file(path) { .Ok(d) => d, .Err(_) => { return nothing } }
     let s = Source { name: path, text: std.bytes.of_str(std.text.from_utf8_lossy(data)), errors: [] }
     let t = Tree.new()
     let program = parse_library(mut s, mut t, mut m.h)

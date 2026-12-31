@@ -1,34 +1,17 @@
-/// Dates, after `builtin.c` and the NetBSD `strptime` that jq carries in `util.c` for Windows.
-/// Formatting is the C runtime's, so names follow the user's locale as they do in jq.
+/// Dates, after `builtin.c`, and the NetBSD `strptime` that jq carries in `util.c` for systems without one.
 namespace jqb.filter
-
-priv const NO_TIME: Tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0 }
 
 priv const BAD_NUMBER: str = "error converting number of seconds since epoch to datetime"
 
-/// `LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER`
-priv const LOCALE_ANSI_PAGE: u32 = 0x20001004
-
-/// Prepares the C runtime as jq's `main` does. Only programs that use it pay for this.
-pub fn Machine.start_crt(mut m: Machine) needs { Crt } {
-    if m.crt_ready { return }
-    m.crt_ready = true
-    let _ = Crt.on_invalid(Crt.ignore_invalid())
-    // jq runs with the ANSI code page of the locale, while Blood programs declare UTF-8.
-    let page: [u32; 1] = [0]
-    let _ = Crt.locale_info(0, LOCALE_ANSI_PAGE, mut page, 2)
-    let name: str = if page[0] == 0 { "" } else { ".${page[0]}" }
-    name.push("\0")
-    let _ = Crt.set_locale(0, std.bytes.of_str(name))
+/// Prepares the C library once. Only programs that use it pay for this.
+priv fn Machine.start_dates(mut m: Machine) needs { jqb.platform.C } {
+    if m.dates_ready { return }
+    m.dates_ready = true
+    jqb.platform.start_dates()
 }
 
-/// A C `int` from a double, as x86 converts it.
-pub fn c_int(x: f64) -> i32 { if x > -2147483649.0 && x < 2147483648.0 { x.trunc().to_i32() } else { std.i32.MIN } }
-
-priv fn seconds_of(x: f64) -> i64 { if x > -9223372036854775808.0 && x < 9223372036854775808.0 { x.trunc().to_i64() } else { std.i64.MIN } }
-
 /// The "broken down time" array of `tm`, with the fraction of `seconds`.
-priv fn Machine.time_array(mut m: Machine, tm: Tm, seconds: f64) -> jqb.json.Val {
+priv fn Machine.time_array(mut m: Machine, tm: jqb.platform.Tm, seconds: f64) -> jqb.json.Val {
     m.h.array_of([
         number(tm.year.to_f64() + 1900.0), number(tm.mon.to_f64()), number(tm.mday.to_f64()), number(tm.hour.to_f64()),
         number(tm.min.to_f64()), number(tm.sec.to_f64() + (seconds - seconds.floor())), number(tm.wday.to_f64()), number(tm.yday.to_f64()),
@@ -36,7 +19,7 @@ priv fn Machine.time_array(mut m: Machine, tm: Tm, seconds: f64) -> jqb.json.Val
 }
 
 /// Reads a broken down time; `.None` when an element is not a number.
-priv fn Machine.read_time(m: Machine, v: jqb.json.Val) -> Option<Tm> {
+priv fn Machine.read_time(m: Machine, v: jqb.json.Val) -> Option<jqb.platform.Tm> {
     let fields: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     for i in 0..std.num.min(v.size(), 8) {
         let n = m.h.cells[v.bits + i]
@@ -46,37 +29,35 @@ priv fn Machine.read_time(m: Machine, v: jqb.json.Val) -> Option<Tm> {
         if i == 0 { x -= 1900.0 }
         fields[i] = if x < -2147483648.0 { std.i32.MIN } else if x > 2147483647.0 { std.i32.MAX } else { x.trunc().to_i32() }
     }
-    .Some(Tm {
+    .Some(jqb.platform.Tm {
         year: fields[0], mon: fields[1], mday: fields[2], hour: fields[3], min: fields[4], sec: fields[5], wday: fields[6], yday: fields[7], isdst: 0,
+        pad: 0, offset: 0, zone: 0,
     })
 }
 
-pub fn Machine.make_time(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val needs { Crt } {
+pub fn Machine.make_time(mut m: Machine, v: jqb.json.Val) -> jqb.json.Val needs { jqb.platform.C } {
     if v.kind() != jqb.json.ARRAY { return m.h.fail_with("mktime requires array inputs") }
     let .Some(tm) = m.read_time(v) else { return m.h.fail_with("mktime requires parsed datetime inputs") }
-    m.start_crt()
-    let t = Crt.utc_seconds(mut tm)
+    m.start_dates()
+    let t = jqb.platform.utc_seconds(mut tm)
     if t == -1 { return m.h.fail_with("invalid gmtime representation") }
     if t == -2 { return m.h.fail_with("mktime not supported on this platform") }
     number(t.to_f64())
 }
 
 /// `gmtime`, or `localtime` when `local`.
-pub fn Machine.break_time(mut m: Machine, v: jqb.json.Val, local: bool) -> jqb.json.Val needs { Crt } {
+pub fn Machine.break_time(mut m: Machine, v: jqb.json.Val, local: bool) -> jqb.json.Val needs { jqb.platform.C } {
     if v.kind() != jqb.json.NUMBER {
-        return m.h.fail_with(if local { "localtime requires numeric inputs" } else { "gmtime requires numeric inputs" })
+        return m.h.fail_with("${jqb.platform.call_name(if local { "localtime" } else { "gmtime" })} requires numeric inputs")
     }
-    m.start_crt()
+    m.start_dates()
     let x = m.h.f64_of(v)
-    let tm = NO_TIME
-    let seconds = seconds_of(x)
-    let failed = if local { Crt.local(mut tm, mut seconds) } else { Crt.utc(mut tm, mut seconds) }
-    if failed != 0 { return m.h.fail_with(BAD_NUMBER) }
+    let .Some(tm) = jqb.platform.broken_down(jqb.platform.c_long(x), local) else { return m.h.fail_with(BAD_NUMBER) }
     m.time_array(tm, x)
 }
 
 /// `strftime`, or `strflocaltime` when `local`.
-pub fn Machine.format_time(mut m: Machine, v: jqb.json.Val, format: jqb.json.Val, local: bool) -> jqb.json.Val needs { Crt } {
+pub fn Machine.format_time(mut m: Machine, v: jqb.json.Val, format: jqb.json.Val, local: bool) -> jqb.json.Val needs { jqb.platform.C } {
     let name = if local { "strflocaltime/1" } else { "strftime/1" }
     let time = v
     if v.kind() == jqb.json.NUMBER {
@@ -87,60 +68,52 @@ pub fn Machine.format_time(mut m: Machine, v: jqb.json.Val, format: jqb.json.Val
     }
     if format.kind() != jqb.json.STRING { return m.h.fail_with("$name requires a string format") }
     let .Some(tm) = m.read_time(time) else { return m.h.fail_with("$name requires parsed datetime inputs") }
-    m.start_crt()
-    if local {
-        tm.isdst = -1
-        let _ = Crt.local_seconds(mut tm)
-    }
+    m.start_dates()
+    jqb.platform.complete(mut tm, local)
     let wanted = m.h.bytes(format).to_vec()
     wanted.truncate(std.bytes.find_byte(wanted, 0, wanted.len(), 0))
     if wanted.is_empty() { return m.h.string("") }
     let out = Vec.filled<u8>(wanted.len() + 100, 0)
-    wanted.push(0)
-    let n = Crt.format_time(mut out, wanted, tm)
+    let n = jqb.platform.format_time(mut out, wanted, tm, local, m.zone)
     if n == 0 { return m.h.fail_with("$name: unknown system failure") }
     // The runtime answers in the locale's code page; jq repairs what is not UTF-8.
     m.h.string(std.bytes.of_str(std.text.from_utf8_lossy(out.view_range(0, n))))
 }
 
-pub fn Machine.now(mut m: Machine) -> jqb.json.Val needs { Crt } {
+pub fn Machine.now(mut m: Machine) -> jqb.json.Val needs { jqb.platform.C } {
     let _ = m
-    let t = TimeSpec { seconds: 0, nanoseconds: 0, pad: 0 }
-    let _ = Crt.now(mut t, 1)
-    number(t.seconds.to_f64() + (t.nanoseconds / 1000).to_f64() / 1000000.0)
+    number(jqb.platform.now())
 }
 
-pub fn Machine.parse_time(mut m: Machine, v: jqb.json.Val, format: jqb.json.Val) -> jqb.json.Val needs { Crt } {
+pub fn Machine.parse_time(mut m: Machine, v: jqb.json.Val, format: jqb.json.Val) -> jqb.json.Val needs { jqb.platform.C } {
     if v.kind() != jqb.json.STRING || format.kind() != jqb.json.STRING { return m.h.fail_with("strptime/1 requires string inputs and arguments") }
-    m.start_crt()
+    m.start_dates()
     let text = m.h.bytes(v).to_vec()
     text.truncate(std.bytes.find_byte(text, 0, text.len(), 0))
     let wanted = m.h.bytes(format).to_vec()
     wanted.truncate(std.bytes.find_byte(wanted, 0, wanted.len(), 0))
-    let r = TimeReader { d: text.clone(), tm: NO_TIME }
-    r.tm.yday = 367
-    let end = r.read(0, wanted)
+    let tm = jqb.platform.NO_TIME
+    let end: Option<u64> = .None
+    if jqb.platform.has_strptime() {
+        if jqb.platform.parse_time(text, wanted) is .Some(found) {
+            tm = found.0
+            end = .Some(found.1)
+        }
+    } else {
+        let r = TimeReader { d: text.clone(), tm }
+        r.tm.yday = 367
+        end = r.read(0, wanted)
+        tm = r.tm
+        tm.wday = jqb.platform.weekday(tm)
+    }
     let at = end.unwrap_or(0)
     if end.is_none() || (at < text.len() && !space(text[at])) {
         return m.h.fail_with("date \"${std.text.from_utf8_lossy(text)}\" does not match format \"${std.text.from_utf8_lossy(wanted)}\"")
     }
-    r.tm.wday = weekday(r.tm)
-    let out = m.time_array(r.tm, 0.0)
+    let out = m.time_array(tm, 0.0)
     if at == text.len() { return out }
     let rest = m.h.string(text.view_range(at, text.len()))
     m.h.append(out, rest)
-}
-
-/// The day of the week by Gauss's rule, as jq computes it.
-priv fn weekday(tm: Tm) -> i32 {
-    let century = (1900 + tm.year) / 100
-    let year = (1900 + tm.year) % 100
-    if tm.mon < 2 { year -= 1 }
-    let mon = tm.mon - 1
-    if mon < 1 { mon += 12 }
-    let day = (tm.mday + (2.6 * mon.to_f64() - 0.2).floor().to_i32() + year + (year.to_f64() / 4.0).floor().to_i32()
-        + (century.to_f64() / 4.0).floor().to_i32() - 2 * century) % 7
-    if day < 0 { day + 7 } else { day }
 }
 
 priv const DAYS: [str; 14] = [
@@ -164,13 +137,13 @@ priv fn leap(y: i32) -> u64 {
     if full % 4 == 0 && (full % 100 != 0 || full % 400 == 0) { 1 } else { 0 }
 }
 
-priv fn space(c: u8) -> bool needs { Crt } { Crt.is_space(c.to_i32()) != 0 }
+priv fn space(c: u8) -> bool needs { jqb.platform.C } { jqb.platform.is_space(c) }
 
-priv fn delimits(c: u8) -> bool needs { Crt } { c == 0 || space(c) }
+priv fn delimits(c: u8) -> bool needs { jqb.platform.C } { c == 0 || space(c) }
 
 priv struct TimeReader {
     priv d: Vec<u8>,
-    priv tm: Tm,
+    priv tm: jqb.platform.Tm,
 }
 
 priv fn TimeReader.byte(r: TimeReader, at: u64) -> u8 { if at < r.d.len() { r.d[at] } else { 0 } }
@@ -197,7 +170,7 @@ priv fn TimeReader.name(r: TimeReader, from: u64, names: [str]) -> Option<(u64, 
         let same = from + name.len() <= r.d.len()
         let k: u64 = 0
         while same && k < name.len() {
-            if ascii_lower(r.d[from + k]) != ascii_lower(name[k]) { same = false }
+            if jqb.platform.ascii_lower(r.d[from + k]) != jqb.platform.ascii_lower(name[k]) { same = false }
             k += 1
         }
         if same { return .Some((i, from + name.len())) }
@@ -205,10 +178,8 @@ priv fn TimeReader.name(r: TimeReader, from: u64, names: [str]) -> Option<(u64, 
     .None
 }
 
-priv fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
-
 /// Reads the text at `start` by `format` into `tm`; answers where it stopped.
-priv fn TimeReader.read(mut r: TimeReader, start: u64, format: [u8]) -> Option<u64> needs { Crt } {
+priv fn TimeReader.read(mut r: TimeReader, start: u64, format: [u8]) -> Option<u64> needs { jqb.platform.C } {
     let at = start
     let f: u64 = 0
     let have_year = false
@@ -355,7 +326,7 @@ priv fn TimeReader.read(mut r: TimeReader, start: u64, format: [u8]) -> Option<u
                     at += 1
                     if t > 2147483647 { return .None }
                 }
-                if Crt.local(mut r.tm, mut t) != 0 { return .None }
+                r.tm = jqb.platform.broken_down(t, true)?
                 have_yday = true
                 have_wday = true
                 have_month = true
@@ -458,6 +429,11 @@ priv fn TimeReader.read(mut r: TimeReader, start: u64, format: [u8]) -> Option<u
             let room = MONTH_STARTS.len() - leap(r.tm.year) * 13 - 1
             let i: u64 = 0
             while i < room && r.tm.yday >= month_start(r.tm.year, i.to_i32()) { i += 1 }
+            if i > 12 && jqb.platform.moves_day_366() {
+                i = 1
+                r.tm.yday -= month_start(r.tm.year, 12)
+                r.tm.year += 1
+            }
             r.tm.mon = i.to_i32() - 1
         }
         if !have_mday { r.tm.mday = r.tm.yday - month_start(r.tm.year, r.tm.mon) + 1 }
@@ -471,7 +447,7 @@ priv fn first_weekday(year: i32) -> i32 {
 
 /// Where a time zone at `from` ends, or `.None` when there is none. Its offset is read but,
 /// as on Windows, never used.
-priv fn TimeReader.zone(r: TimeReader, from: u64, mandatory: bool) -> Option<u64> needs { Crt } {
+priv fn TimeReader.zone(r: TimeReader, from: u64, mandatory: bool) -> Option<u64> needs { jqb.platform.C } {
     let c = r.byte(from)
     if c != '+' && c != '-' {
         let at = from + 1
@@ -514,24 +490,15 @@ priv fn TimeReader.zone(r: TimeReader, from: u64, mandatory: bool) -> Option<u64
     .None
 }
 
-priv fn TimeReader.named_zone(r: TimeReader, from: u64, _mandatory: bool) -> Option<u64> needs { Crt } {
+priv fn TimeReader.named_zone(r: TimeReader, from: u64, _mandatory: bool) -> Option<u64> needs { jqb.platform.C } {
     let c = r.byte(from)
     if c >= 'A' && c <= 'Y' && c != 'K' && delimits(r.byte(from + 1)) { return .Some(from + 1) }
     let three = !delimits(c) && !delimits(r.byte(from + 1)) && !delimits(r.byte(from + 2)) && delimits(r.byte(from + 3))
     if three {
         if r.name(from, ["EST", "CST", "MST", "PST", "EDT", "CDT", "MDT", "PDT"]) is .Some(found) { return .Some(found.1) }
-        for which in 0i32..2 {
-            let name = Vec.filled<u8>(256, 0)
-            let size: u64 = 0
-            if Crt.zone_name(mut size, mut name, which) == 0 {
-                name.truncate(std.bytes.find_byte(name, 0, name.len(), 0))
-                let same = from + name.len() <= r.d.len()
-                for k in 0..name.len() { if same && ascii_lower(r.d[from + k]) != ascii_lower(name[k]) { same = false } }
-                if same { return .Some(from + name.len()) }
-            }
-        }
+        if jqb.platform.named_zone(r.d, from) is .Some(end) { return .Some(end) }
     }
-    if Crt.is_alphanumeric(c.to_i32()) == 0 { return .None }
+    if !jqb.platform.is_alphanumeric(c) { return .None }
     let at = from
     while !delimits(r.byte(at)) && at - from < 511 { at += 1 }
     .Some(at)

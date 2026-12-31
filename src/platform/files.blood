@@ -1,0 +1,234 @@
+/// Files, paths and streams, with the messages each C library gives.
+namespace jqb.platform
+
+/// `_O_BINARY`
+priv const OPEN_BINARY: i32 = 0x8000
+
+/// `STD_OUTPUT_HANDLE`
+priv const STDOUT: u32 = 4294967285
+
+priv const INTERRUPTED: i32 = 4
+
+/// Whether streams have a text mode, where CRLF stands for LF and Ctrl-Z ends a file.
+@inline
+pub fn text_mode() -> bool { std.os.target() is .Windows }
+
+/// Appends `d`, read from a file that jq opens as text.
+pub fn append_text(mut out: std.bytes.Bytes, d: [u8]) {
+    if !text_mode() {
+        out.push_bytes(d)
+        return
+    }
+    let end = std.bytes.find_byte(d, 0, d.len(), 0x1a)
+    let at: u64 = 0
+    while at < end {
+        let cr = std.bytes.find_byte(d, at, end, '\r')
+        let keep = cr < end && !(cr + 1 < end && d[cr + 1] == '\n')
+        let stop = if keep { cr + 1 } else { cr }
+        out.push_bytes(d[at..stop])
+        at = cr + 1
+    }
+}
+
+/// What `strerror` says for `code`.
+priv fn error_text(code: i32) -> str needs { C } {
+    let out = Vec.filled<u8>(256, 0)
+    let _ = match std.os.target() { .Linux => C.error_text_linux(code, mut out), .MacOs => C.error_text_macos(code, mut out), _ => 0 }
+    std.text.from_utf8_lossy(out.view_range(0, std.bytes.find_byte(out, 0, out.len(), 0)))
+}
+
+priv fn windows_message(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound | .NotDir => "No such file or directory",
+        .Denied | .IsDir | .NotPermitted => "Permission denied",
+        .Invalid => "Invalid argument",
+        _ => "Unknown error",
+    }
+}
+
+/// Why writing failed, in the words of jq's last message.
+pub fn write_problem(kind: std.sys.IoKind) -> str needs { C } {
+    if text_mode() { return "Invalid argument" }
+    match kind { .BrokenPipe => error_text(32), .Other { code } => error_text(code), .Invalid => error_text(22), _ => error_text(5) }
+}
+
+/// Opens a file for reading, or answers why it cannot. A path is bytes that need not be UTF-8.
+pub fn open(path: [u8]) -> Result<i32, str> needs { C, std.sys.Fs } {
+    let name = zero_ended(path)
+    if std.os.target() is .Windows {
+        if path.is_empty() { return .Err("Invalid argument") }
+        let file = C.open_windows(name, OPEN_BINARY)
+        if file >= 0 { return .Ok(file) }
+        return match read_file(std.text.from_utf8_lossy(path)) { .Ok(_) => .Err("Unknown error"), .Err(why) => .Err(why) }
+    }
+    try { Result.Ok(C.open_unix(name, 0, 0)?) } catch { std.os.Errno { code } => Result.Err(error_text(code)) }
+}
+
+/// Reads up to the size of `into`: how much, with 0 at the end, or why it failed.
+pub fn read(file: i32, mut into: Vec<u8>) -> Result<u64, str> needs { C } {
+    if std.os.target() is .Windows {
+        let size = into.len().to_u32()
+        let got = C.read_windows(file, mut into, size)
+        return .Ok(if got > 0 { got.to_u64() } else { 0 })
+    }
+    loop {
+        let got = try { C.read_unix(file, mut into)? } catch {
+            std.os.Errno { code } => {
+                if code == INTERRUPTED { continue }
+                return .Err(error_text(code))
+            },
+        }
+        return .Ok(got.to_u64())
+    }
+}
+
+pub fn close(file: i32) needs { C } {
+    let _ = if std.os.target() is .Windows { C.close_windows(file) } else { C.close_unix(file) }
+}
+
+/// The size of an open file, or 0 when it has none, as a pipe.
+pub fn file_size(file: i32) -> i64 needs { C } {
+    if std.os.target() is .Windows { return C.file_size_windows(file) }
+    let st = std.sys.zero_stat()
+    if C.status_of_open(file, mut st) != 0 || !is_regular(st) { 0 } else { std.sys.stat_size(st) }
+}
+
+/// `S_ISREG`
+priv fn is_regular(st: std.sys.CStat) -> bool { std.sys.stat_mode(st) & 0xf000 == 0x8000 }
+
+/// `S_ISDIR`
+priv fn is_directory(st: std.sys.CStat) -> bool { std.sys.stat_mode(st) & 0xf000 == 0x4000 }
+
+/// Whether `path` can be opened twice and read from the start each time, unlike a named pipe.
+pub fn rereadable(path: [u8]) -> bool needs { C } {
+    if std.os.target() is .Windows { return true }
+    let st = std.sys.zero_stat()
+    C.status_of(zero_ended(path), mut st) == 0 && is_regular(st)
+}
+
+/// Makes standard input give its bytes unchanged.
+pub fn use_raw_input() needs { C } { if std.os.target() is .Windows { let _ = C.set_mode(0, OPEN_BINARY) } }
+
+/// Whether a console at standard output shows colors, turning them on if that takes a call.
+pub fn shows_colors() -> bool needs { C } {
+    if std.os.target() is .Windows {
+        let handle = C.standard_handle(STDOUT)
+        let mode: u32 = 0
+        return C.console_mode(handle, mut mode) != 0 && C.set_console_mode(handle, mode | 4) != 0
+    }
+    true
+}
+
+/// How much of `d` a console shows at once: up to its last line end, or everything on Windows.
+pub fn shown_at_once(d: [u8]) -> u64 {
+    if text_mode() { return d.len() }
+    let n = d.len()
+    while n > 0 && d[n - 1] != '\n' { n -= 1 }
+    n
+}
+
+/// The arguments after the program's name, as bytes that need not be UTF-8.
+pub fn arguments() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    if !text_mode() { return std.os.args_bytes() }
+    let out: Vec<std.bytes.Bytes> = []
+    for a in std.os.args() { out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    out
+}
+
+/// The names and values of the environment, as bytes that need not be UTF-8.
+pub fn variables() -> Vec<(std.bytes.Bytes, std.bytes.Bytes)> needs { std.sys.Env } {
+    let out: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = []
+    if text_mode() {
+        for (name, value) in std.sys.Env.vars() { out.push((std.bytes.Bytes.from_vec(std.bytes.of_str(name)), std.bytes.Bytes.from_vec(std.bytes.of_str(value)))) }
+    } else {
+        for e in std.sys.Env.vars_bytes() { out.push((e.key.clone(), e.value.clone())) }
+    }
+    out
+}
+
+/// Reads a whole file as text, or answers why it could not be opened.
+pub fn read_file(path: str) -> Result<std.bytes.Bytes, str> needs { C, std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    if std.os.target() is .Windows {
+        return try {
+            append_text(mut out, std.sys.Fs.read(path)?)
+            Result.Ok(out)
+        } catch {
+            std.sys.IoError { kind, .. } => Result.Err(windows_message(kind)),
+        }
+    }
+    let file = match open(std.bytes.of_str(path)) { .Ok(f) => f, .Err(why) => { return .Err(why) } }
+    defer close(file)
+    let st = std.sys.zero_stat()
+    if C.status_of_open(file, mut st) != 0 || is_directory(st) { return .Err("It's a directory") }
+    let buffer = Vec.filled<u8>(65536, 0)
+    loop {
+        match read(file, mut buffer) {
+            .Ok(n) => {
+                if n == 0 { return .Ok(out) }
+                out.push_bytes(buffer.view_range(0, n))
+            },
+            .Err(why) => { return .Err(why) },
+        }
+    }
+}
+
+// Paths
+
+priv fn is_separator(c: u8) -> bool { c == '/' || (text_mode() && c == '\\') }
+
+/// The path without its last component, as `dirname` answers.
+pub fn directory_of(path: str) -> str {
+    let d = std.bytes.of_str(path)
+    let end = d.len()
+    while end > 1 && is_separator(d[end - 1]) { end -= 1 }
+    while end > 0 && !is_separator(d[end - 1]) { end -= 1 }
+    if end == 0 { return if text_mode() && d.len() > 1 && d[1] == ':' { "${path[0..2].clone()}." } else { "." } }
+    // A root keeps its separator.
+    let from = end
+    while end > 1 && is_separator(d[end - 1]) { end -= 1 }
+    if text_mode() && end > 0 && d[end - 1] == ':' { end = from }
+    path[0..end].clone()
+}
+
+/// The absolute form of `path`, or `path` itself when there is none.
+pub fn full_path(path: str) -> str needs { C } {
+    let name = zero_ended(std.bytes.of_str(path))
+    let out = Vec.filled<u8>(if text_mode() { 260 } else { 4096 }, 0)
+    let found = if std.os.target() is .Windows { C.full_path_windows(mut out, name, 260) } else { C.full_path_unix(name, mut out) }
+    if found.is_none() { return path.clone() }
+    std.text.from_utf8_lossy(out.view_range(0, std.bytes.find_byte(out, 0, out.len(), 0)))
+}
+
+pub fn is_relative(path: str) -> bool {
+    let d = std.bytes.of_str(path)
+    if !text_mode() { return !(d.len() > 0 && d[0] == '/') }
+    !(d.len() > 0 && d[0] == '\\') && !(d.len() > 1 && d[1] == ':')
+}
+
+/// The user's directory.
+pub fn home() -> Option<str> needs { std.sys.Env } {
+    let found = std.sys.Env.var("HOME")
+    if found.is_some() || !text_mode() { return found }
+    found = std.sys.Env.var("USERPROFILE")
+    if found.is_none() {
+        if std.sys.Env.var("HOMEPATH") is .Some(path) { found = .Some("${std.sys.Env.var("HOMEDRIVE").unwrap_or("")}$path") }
+    }
+    found
+}
+
+/// What the reference reports for its own build, which programs can read as `$JQ_BUILD_CONFIGURATION`.
+pub fn build_configuration() -> str needs { C } {
+    let flags = "CFLAGS=-O2 -pthread -fstack-protector-all"
+    match std.os.target() {
+        .Windows => "--disable-docs --with-oniguruma=builtin --disable-shared --enable-static --enable-all-static '$flags -Wl,--stack,8388608' LDFLAGS=-s",
+        .MacOs => {
+            let host = "arm64-apple-darwin23.6.0"
+            "--host=$host --disable-docs --with-oniguruma=builtin --disable-shared --enable-static --enable-all-static '$flags' host_alias=$host 'CC=clang -target $host' LDFLAGS=-dead_strip"
+        },
+        _ => {
+            let host: str = if is_arm() { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" }
+            "--host=$host --disable-docs --with-oniguruma=builtin --enable-static --enable-all-static '$flags' host_alias=$host CC=$host-gcc LDFLAGS=-s CPP=$host-cpp"
+        },
+    }
+}

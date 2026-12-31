@@ -1,0 +1,111 @@
+/// Mathematical functions that the C libraries name or compute differently.
+namespace jqb.platform
+
+pub fn j0(x: f64) -> f64 needs { C } { if std.os.target() is .Windows { C.j0_windows(x) } else { C.j0_unix(x) } }
+
+pub fn j1(x: f64) -> f64 needs { C } { if std.os.target() is .Windows { C.j1_windows(x) } else { C.j1_unix(x) } }
+
+pub fn y0(x: f64) -> f64 needs { C } { if std.os.target() is .Windows { C.y0_windows(x) } else { C.y0_unix(x) } }
+
+pub fn y1(x: f64) -> f64 needs { C } { if std.os.target() is .Windows { C.y1_windows(x) } else { C.y1_unix(x) } }
+
+pub fn jn(n: f64, x: f64) -> f64 needs { C } {
+    let order = c_int(n)
+    if std.os.target() is .Windows { C.jn_windows(order, x) } else { C.jn_unix(order, x) }
+}
+
+pub fn yn(n: f64, x: f64) -> f64 needs { C } {
+    let order = c_int(n)
+    if std.os.target() is .Windows { C.yn_windows(order, x) } else { C.yn_unix(order, x) }
+}
+
+/// `scalbln`, whose exponent is a C `long`: 32 bits on Windows.
+pub fn scalbln(x: f64, e: f64) -> f64 needs { C } {
+    if std.os.target() is .Windows { C.ldexp(x, c_int(e)) } else { C.scalbln(x, c_long(e)) }
+}
+
+pub fn lgamma(x: f64) -> f64 needs { C } { if std.os.target() is .Windows { cephes_lgamma(x) } else { C.lgamma(x) } }
+
+/// Whether jq has `exp10`, `gamma`, `significand`, `lgamma_r`, `drem` and `scalb`. Its Windows build lacks them.
+pub fn has_extra_math() -> bool { !(std.os.target() is .Windows) }
+
+pub fn exp10(x: f64) -> f64 needs { C } {
+    match std.os.target() { .Linux => C.exp10_linux(x), .MacOs => C.exp10_macos(x), _ => std.f64.NAN }
+}
+
+/// `gamma`, which is the logarithm of it on Linux only.
+pub fn gamma(x: f64) -> f64 needs { C } {
+    match std.os.target() { .Linux => C.lgamma(x), _ => C.tgamma(x) }
+}
+
+pub fn significand(x: f64) -> f64 needs { C } {
+    if std.os.target() is .Linux { return C.significand(x) }
+    let e: i32 = 0
+    2.0 * C.frexp(x, mut e)
+}
+
+/// `lgamma_r`: the logarithm of gamma, and gamma's sign.
+pub fn lgamma_r(x: f64) -> (f64, i32) needs { C } {
+    let sign: i32 = 0
+    let v = if std.os.target() is .Windows { std.f64.NAN } else { C.lgamma_r(x, mut sign) }
+    (v, sign)
+}
+
+pub fn scalb(x: f64, e: f64) -> f64 needs { C } { if std.os.target() is .Windows { std.f64.NAN } else { C.scalb(x, e) } }
+
+/// The logarithm of gamma as in the Cephes library, whose code jq's Windows build carries; the C runtime
+/// rounds the last digits otherwise. The ARM64 build fuses multiplications with the additions after them.
+priv fn cephes_lgamma(x: f64) -> f64 needs { C } {
+    let fused = is_arm()
+    if x != x { return x }
+    if std.f64.is_infinite(x) { return std.f64.INFINITY }
+    if x < -34.0 {
+        let q = -x
+        let w = cephes_lgamma(q)
+        let p = q.floor()
+        if p == q { return std.f64.INFINITY }
+        let z = q - p
+        if z > 0.5 {
+            p += 1.0
+            z = p - q
+        }
+        z = q * C.sin(3.141592653589793 * z)
+        return if z == 0.0 { std.f64.INFINITY } else { 1.1447298858494002 - C.log(z) - w }
+    }
+    if x < 13.0 {
+        let z: f64 = 1.0
+        let p: f64 = 0.0
+        let u = x
+        while u >= 3.0 {
+            p -= 1.0
+            u = x + p
+            z *= u
+        }
+        while u < 2.0 {
+            if u == 0.0 { return std.f64.INFINITY }
+            z /= u
+            p += 1.0
+            u = x + p
+        }
+        if u == 2.0 { return C.log(z.abs()) }
+        let y = x + (p - 2.0)
+        let over = polynomial(fused, y, [-1378.2515256912086, -38801.631513463784, -331612.9927388712, -1162370.974927623, -1721737.0082083966, -853555.6642457654])
+        let under = polynomial(fused, y, [1.0, -351.81570143652345, -17064.210665188115, -220528.59055385445, -1139334.4436798252, -2532523.0717758294, -2018891.4143353277])
+        return C.log(z.abs()) + y * over / under
+    }
+    if x > 2.556348e305 { return std.f64.INFINITY }
+    let q = add_product(fused, x - 0.5, C.log(x), -x) + 0.9189385332046728
+    if x > 1.0e8 { return q }
+    let p = 1.0 / (x * x)
+    if x >= 1000.0 { return q + polynomial(fused, p, [0.0007936507936507937, -0.002777777777777778, 0.08333333333333333]) / x }
+    q + polynomial(fused, p, [0.0008116141674705085, -0.0005950619042843014, 0.0007936503404577169, -0.002777777777300997, 0.08333333333333319]) / x
+}
+
+/// `a * b + c`, rounded once when `fused`.
+priv fn add_product(fused: bool, a: f64, b: f64, c: f64) -> f64 { if fused { std.f64.fma(a, b, c) } else { a * b + c } }
+
+priv fn polynomial(fused: bool, x: f64, terms: [f64]) -> f64 {
+    let v = terms[0]
+    for i in 1..terms.len() { v = add_product(fused, v, x, terms[i]) }
+    v
+}

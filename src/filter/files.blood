@@ -1,42 +1,9 @@
-/// Files as jq's C code sees them on Windows.
+/// Files given as values.
 namespace jqb.filter
 
-/// Windows text mode, as jq opens its inputs: CRLF reads as LF and Ctrl-Z ends the file.
-pub fn append_text_mode(mut out: std.bytes.Bytes, d: [u8]) {
-    let end = std.bytes.find_byte(d, 0, d.len(), 0x1a)
-    let at: u64 = 0
-    while at < end {
-        let cr = std.bytes.find_byte(d, at, end, '\r')
-        let keep = cr < end && !(cr + 1 < end && d[cr + 1] == '\n')
-        let stop = if keep { cr + 1 } else { cr }
-        out.push_bytes(d[at..stop])
-        at = cr + 1
-    }
-}
-
-priv fn system_message(e: std.sys.IoError) -> str {
-    match e.kind {
-        .NotFound | .NotDir => "No such file or directory",
-        .Denied | .IsDir | .NotPermitted => "Permission denied",
-        .Invalid => "Invalid argument",
-        _ => "Unknown error",
-    }
-}
-
-/// Reads a whole file in text mode, or answers why it could not be opened.
-pub fn read_file(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
-    let out = std.bytes.Bytes.new()
-    try {
-        append_text_mode(mut out, std.sys.Fs.read(path)?)
-        Result.Ok(out)
-    } catch {
-        std.sys.IoError { kind, path: p } => Result.Err(system_message(std.sys.IoError { kind, path: p })),
-    }
-}
-
 /// Loads a file as one string when `raw`, or else as the array of its JSON values.
-pub fn load_value(mut h: jqb.json.Heap, path: str, raw: bool) -> Result<jqb.json.Val, str> needs { std.sys.Fs } {
-    let data = match read_file(path) { .Ok(d) => d, .Err(why) => { return .Err("Could not open $path: $why") } }
+pub fn load_value(mut h: jqb.json.Heap, path: str, raw: bool) -> Result<jqb.json.Val, str> needs { jqb.platform.C, std.sys.Fs } {
+    let data = match jqb.platform.read_file(path) { .Ok(d) => d, .Err(why) => { return .Err("Could not open $path: $why") } }
     let at = h.text.len()
     if raw {
         jqb.json.push_repaired(mut h.text, data, 0, data.len())

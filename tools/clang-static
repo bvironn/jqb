@@ -1,0 +1,8 @@
+#!/bin/sh
+# Links Linux executables with the C library inside, as the official jq binaries are. Blood does not take
+# `-static` from package.blood, so this stands in for the compiler: BLOOD_CC="$PWD/tools/clang-static".
+# Steps that do not link pass through unchanged.
+for a in "$@"; do
+    case "$a" in -c | -S | -E | -emit-llvm | --version | -print* | -dumpmachine) exec clang "$@" ;; esac
+done
+exec clang "$@" -static-pie

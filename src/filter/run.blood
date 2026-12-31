@@ -40,7 +40,9 @@ pub struct Machine {
     /// Regular expressions compiled so far.
     pub regexes: Vec<Compiled>,
     /// Whether the C runtime has its locale and error handler.
-    pub crt_ready: bool,
+    pub dates_ready: bool,
+    /// The user's `TZ`.
+    pub zone: Option<str>,
     pub paths: Paths,
     /// Where the program's own values end in the heap. Between runs its bases go back there.
     pub sealed_text: u64,
@@ -81,7 +83,7 @@ priv const NATIVE_SETPATH: u32 = 18
 
 priv const NULL_VALUE: jqb.json.Val = jqb.json.Val { meta: 1, bits: 0 }
 
-pub fn Machine.new(move h: jqb.json.Heap, move c: Compiler, names: Vec<str>, mode: InputMode, binary: bool, move paths: Paths) -> Machine {
+pub fn Machine.new(move h: jqb.json.Heap, move c: Compiler, names: Vec<str>, paths_of: Vec<std.bytes.Bytes>, mode: InputMode, binary: bool, move paths: Paths) -> Machine {
     let env = c.env.sealed()
     let names_used = c.names_used.clone()
     let Compiler { tree, code, functions, .. } = move c
@@ -90,10 +92,10 @@ pub fn Machine.new(move h: jqb.json.Heap, move c: Compiler, names: Vec<str>, mod
     h.seal()
     let sealed_text = h.text_base
     let sealed_cells = h.cells_base
-    let input = Input.new(h, names, mode, binary)
+    let input = Input.new(h, names, paths_of, mode, binary)
     Machine {
         h, input, debug_style: jqb.json.compact_style(), stderr: std.bytes.Bytes.new(), env, halted: false, exit_code: NULL_VALUE, exit_message: NULL_VALUE,
-        error: NULL_VALUE, regexes: [], crt_ready: false, paths, sealed_text, sealed_cells, collect_at: LEAST_GARBAGE, names: names_used, code, functions, constants,
+        error: NULL_VALUE, regexes: [], dates_ready: false, zone: .None, paths, sealed_text, sealed_cells, collect_at: LEAST_GARBAGE, names: names_used, code, functions, constants,
         data: Vec.filled<Cell>(256, Cell { v: NULL_VALUE, link: 0 }), top: 0, data_end: 1, data_floor: 1,
         frames: [NULL_VALUE], frame: 0, frame_end: 1, frame_floor: 1, forks: [], fork_count: 0,
         path: NULL_VALUE, at_path: NULL_VALUE, nest: 0, labels: 0, fresh: true,
@@ -333,7 +335,7 @@ priv fn Machine.invalid_path(mut m: Machine, what: str, v: jqb.json.Val) -> jqb.
 }
 
 /// Runs to the next output. `.None` means the program is done; see `error` and `halted`.
-pub fn Machine.next(mut m: Machine) -> Option<jqb.json.Val> needs { Crt, std.sys.Fs } {
+pub fn Machine.next(mut m: Machine) -> Option<jqb.json.Val> needs { jqb.platform.C, std.sys.Fs } {
     let pc = m.restore()
     if pc == NONE.to_u64() { return .None }
     let resuming = !m.fresh

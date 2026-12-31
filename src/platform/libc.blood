@@ -1,0 +1,243 @@
+/// Everything that differs between the systems jqb runs on. The rest of the program asks here instead of
+/// looking at the system itself.
+///
+/// The official jq binary of each system defines what is right there, and it is built on that system's C
+/// library. So jqb calls the same library: dates follow it, and mathematical functions round alike.
+namespace jqb.platform
+
+/// `struct tm`. Windows has only the first nine fields.
+@repr(C)
+@derive(Copy)
+pub struct Tm {
+    pub sec: i32,
+    pub min: i32,
+    pub hour: i32,
+    pub mday: i32,
+    pub mon: i32,
+    pub year: i32,
+    pub wday: i32,
+    pub yday: i32,
+    pub isdst: i32,
+    pub pad: i32,
+    pub offset: i64,
+    pub zone: u64,
+}
+
+pub const NO_TIME: Tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0, pad: 0, offset: 0, zone: 0 }
+
+/// `struct _timespec64` or `struct timeval`: seconds, and nanoseconds or microseconds.
+@repr(C)
+@derive(Copy)
+pub struct Moment {
+    pub seconds: i64,
+    pub fraction: i32,
+    pub pad: i32,
+}
+
+/// `SYSTEM_INFO`
+@repr(C)
+@derive(Copy)
+pub struct SystemInfo {
+    pub cpu: u16,
+    pub reserved: u16,
+    pub page: u32,
+    pub rest: [u64; 5],
+}
+
+pub shareable extern service C {
+    // Windows
+    @target(os: "windows")
+    fn set_locale_windows(category: i32, @ptr name: [u8]) -> Option<std.ffi.Ptr<u8>> = "setlocale"
+    @target(os: "windows")
+    fn locale_info(name: u64, what: u32, @ptr mut out: [u32], size: i32) -> i32 = "GetLocaleInfoEx"
+    @target(os: "windows")
+    fn on_invalid(handler: std.ffi.CFn<fn(u64, u64, u64, u32, u64) -> ()>) -> u64 = "_set_thread_local_invalid_parameter_handler"
+    @c_symbol("jqb_ignore_invalid")
+    fn ignore_invalid() -> std.ffi.CFn<fn(u64, u64, u64, u32, u64) -> ()>
+    @target(os: "windows")
+    fn utc_seconds_windows(mut tm: Tm) -> i64 = "_mkgmtime64"
+    @target(os: "windows")
+    fn local_seconds_windows(mut tm: Tm) -> i64 = "_mktime64"
+    @target(os: "windows")
+    fn utc_windows(mut tm: Tm, mut seconds: i64) -> i32 = "_gmtime64_s"
+    @target(os: "windows")
+    fn local_windows(mut tm: Tm, mut seconds: i64) -> i32 = "_localtime64_s"
+    @target(os: "windows")
+    fn now_windows(mut t: Moment, base: i32) -> i32 = "_timespec64_get"
+    @target(os: "windows")
+    fn load_zone_windows() = "_tzset"
+    @target(os: "windows")
+    fn zone_name(mut size: u64, mut name: [u8], which: i32) -> i32 = "_get_tzname"
+    @target(os: "windows")
+    fn full_path_windows(@ptr mut out: [u8], @ptr path: [u8], size: u64) -> Option<std.ffi.MutPtr<u8>> = "_fullpath"
+    @target(os: "windows")
+    fn standard_handle(which: u32) -> u64 = "GetStdHandle"
+    @target(os: "windows")
+    fn console_mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode"
+    @target(os: "windows")
+    fn set_console_mode(handle: u64, mode: u32) -> i32 = "SetConsoleMode"
+    @target(os: "windows")
+    fn system_info(mut info: SystemInfo) = "GetSystemInfo"
+    @target(os: "windows")
+    fn open_windows(@ptr path: [u8], flags: i32) -> i32 = "_open"
+    @target(os: "windows")
+    fn read_windows(file: i32, @ptr mut into: [u8], size: u32) -> i32 = "_read"
+    @target(os: "windows")
+    fn file_size_windows(file: i32) -> i64 = "_filelengthi64"
+    @target(os: "windows")
+    fn close_windows(file: i32) -> i32 = "_close"
+    @target(os: "windows")
+    fn set_mode(file: i32, mode: i32) -> i32 = "_setmode"
+    @target(os: "windows")
+    fn j0_windows(x: f64) -> f64 = "_j0"
+    @target(os: "windows")
+    fn j1_windows(x: f64) -> f64 = "_j1"
+    @target(os: "windows")
+    fn y0_windows(x: f64) -> f64 = "_y0"
+    @target(os: "windows")
+    fn y1_windows(x: f64) -> f64 = "_y1"
+    @target(os: "windows")
+    fn jn_windows(n: i32, x: f64) -> f64 = "_jn"
+    @target(os: "windows")
+    fn yn_windows(n: i32, x: f64) -> f64 = "_yn"
+
+    // Linux and macOS
+    @target(os: "linux", os: "macos")
+    fn utc_seconds_unix(mut tm: Tm) -> i64 = "timegm"
+    @target(os: "linux", os: "macos")
+    fn local_seconds_unix(mut tm: Tm) -> i64 = "mktime"
+    @target(os: "linux", os: "macos")
+    fn utc_unix(mut seconds: i64, mut tm: Tm) -> u64 = "gmtime_r"
+    @target(os: "linux", os: "macos")
+    fn local_unix(mut seconds: i64, mut tm: Tm) -> u64 = "localtime_r"
+    @target(os: "linux", os: "macos")
+    fn load_zone_unix() = "tzset"
+    @target(os: "linux", os: "macos")
+    fn parse_time(@ptr text: [u8], @ptr format: [u8], mut tm: Tm) -> u64 = "strptime"
+    @target(os: "linux", os: "macos")
+    fn now_unix(mut t: Moment, zone: u64) -> i32 = "gettimeofday"
+    @target(os: "linux", os: "macos")
+    fn full_path_unix(@ptr path: [u8], @ptr mut out: [u8]) -> Option<std.ffi.MutPtr<u8>> = "realpath"
+    @target(os: "linux", os: "macos")
+    fn open_unix(@ptr path: [u8], flags: i32, ...mode: i32) -> i32 fails { std.os.Errno } = "open"
+    @target(os: "linux", os: "macos")
+    fn read_unix(file: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    @target(os: "linux", os: "macos")
+    fn close_unix(file: i32) -> i32 = "close"
+    @target(os: "linux", os: "macos")
+    fn status_of(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "stat"
+    @target(os: "linux", os: "macos")
+    fn status_of_open(file: i32, mut st: std.sys.CStat) -> i32 = "fstat"
+    @target(os: "linux")
+    fn error_text_linux(code: i32, mut out: [u8]) -> i32 = "__xpg_strerror_r"
+    @target(os: "macos")
+    fn error_text_macos(code: i32, mut out: [u8]) -> i32 = "strerror_r"
+    @target(os: "macos")
+    fn set_locale_macos(category: i32, @ptr name: [u8]) -> Option<std.ffi.Ptr<u8>> = "setlocale"
+    @target(os: "macos")
+    fn set_variable(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv"
+    @target(os: "macos")
+    fn unset_variable(@ptr name: [u8]) -> i32 = "unsetenv"
+    @target(os: "linux", os: "macos")
+    fn j0_unix(x: f64) -> f64 = "j0"
+    @target(os: "linux", os: "macos")
+    fn j1_unix(x: f64) -> f64 = "j1"
+    @target(os: "linux", os: "macos")
+    fn y0_unix(x: f64) -> f64 = "y0"
+    @target(os: "linux", os: "macos")
+    fn y1_unix(x: f64) -> f64 = "y1"
+    @target(os: "linux", os: "macos")
+    fn jn_unix(n: i32, x: f64) -> f64 = "jn"
+    @target(os: "linux", os: "macos")
+    fn yn_unix(n: i32, x: f64) -> f64 = "yn"
+    @target(os: "linux", os: "macos")
+    fn lgamma(x: f64) -> f64 = "lgamma"
+    @target(os: "linux", os: "macos")
+    fn lgamma_r(x: f64, mut sign: i32) -> f64 = "lgamma_r"
+    @target(os: "linux", os: "macos")
+    fn scalb(x: f64, e: f64) -> f64 = "scalb"
+    @target(os: "linux", os: "macos")
+    fn scalbln(x: f64, e: i64) -> f64 = "scalbln"
+    @target(os: "linux")
+    fn exp10_linux(x: f64) -> f64 = "exp10"
+    @target(os: "macos")
+    fn exp10_macos(x: f64) -> f64 = "__exp10"
+    @target(os: "linux")
+    fn significand(x: f64) -> f64 = "significand"
+
+    // Everywhere
+    fn format_time(mut out: [u8], @ptr format: [u8], tm: Tm) -> u64 = "strftime"
+    fn is_space(c: i32) -> i32 = "isspace"
+    fn is_alphanumeric(c: i32) -> i32 = "isalnum"
+    fn acos(x: f64) -> f64 = "acos"
+    fn acosh(x: f64) -> f64 = "acosh"
+    fn asin(x: f64) -> f64 = "asin"
+    fn asinh(x: f64) -> f64 = "asinh"
+    fn atan(x: f64) -> f64 = "atan"
+    fn atanh(x: f64) -> f64 = "atanh"
+    fn cbrt(x: f64) -> f64 = "cbrt"
+    fn cos(x: f64) -> f64 = "cos"
+    fn cosh(x: f64) -> f64 = "cosh"
+    fn erf(x: f64) -> f64 = "erf"
+    fn erfc(x: f64) -> f64 = "erfc"
+    fn exp(x: f64) -> f64 = "exp"
+    fn exp2(x: f64) -> f64 = "exp2"
+    fn expm1(x: f64) -> f64 = "expm1"
+    fn log(x: f64) -> f64 = "log"
+    fn log10(x: f64) -> f64 = "log10"
+    fn log1p(x: f64) -> f64 = "log1p"
+    fn log2(x: f64) -> f64 = "log2"
+    fn logb(x: f64) -> f64 = "logb"
+    fn sin(x: f64) -> f64 = "sin"
+    fn sinh(x: f64) -> f64 = "sinh"
+    fn tan(x: f64) -> f64 = "tan"
+    fn tanh(x: f64) -> f64 = "tanh"
+    fn tgamma(x: f64) -> f64 = "tgamma"
+    fn atan2(x: f64, y: f64) -> f64 = "atan2"
+    fn fdim(x: f64, y: f64) -> f64 = "fdim"
+    fn fmod(x: f64, y: f64) -> f64 = "fmod"
+    fn hypot(x: f64, y: f64) -> f64 = "hypot"
+    fn nextafter(x: f64, y: f64) -> f64 = "nextafter"
+    fn pow(x: f64, y: f64) -> f64 = "pow"
+    fn remainder(x: f64, y: f64) -> f64 = "remainder"
+    fn ldexp(x: f64, e: i32) -> f64 = "ldexp"
+    fn frexp(x: f64, mut e: i32) -> f64 = "frexp"
+    fn modf(x: f64, mut whole: f64) -> f64 = "modf"
+}
+
+/// Lets the Windows C runtime report a bad argument instead of ending the process, as in jq's build.
+@c_fn("jqb_ignore_invalid")
+pub fn ignore_invalid(_expression: u64, _function: u64, _file: u64, _line: u32, _reserved: u64) {}
+
+/// `text` with the zero that ends a C string.
+priv fn zero_ended(text: [u8]) -> Vec<u8> {
+    let d = text.to_vec()
+    d.push(0)
+    d
+}
+
+/// Whether the CPU this program was built for is ARM64.
+priv fn is_arm() -> bool needs { C } {
+    match std.os.target() {
+        .Windows => {
+            let info = SystemInfo { cpu: 0, reserved: 0, page: 0, rest: [0, 0, 0, 0, 0] }
+            C.system_info(mut info)
+            // `PROCESSOR_ARCHITECTURE_ARM64`. Under emulation this answers the emulated CPU.
+            info.cpu == 12
+        },
+        .MacOs => true,
+        _ => std.os.host_arch_raw() is .Some(.Aarch64),
+    }
+}
+
+/// A C `int` from a double. Outside its range x86 answers the least one, and ARM the nearest or 0.
+pub fn c_int(x: f64) -> i32 needs { C } {
+    if x > -2147483649.0 && x < 2147483648.0 { return x.trunc().to_i32() }
+    if !is_arm() { std.i32.MIN } else if x != x { 0 } else if x > 0.0 { std.i32.MAX } else { std.i32.MIN }
+}
+
+/// A 64-bit C integer from a double, by the same rules.
+pub fn c_long(x: f64) -> i64 needs { C } {
+    if x > -9223372036854775808.0 && x < 9223372036854775808.0 { return x.trunc().to_i64() }
+    if !is_arm() { std.i64.MIN } else if x != x { 0 } else if x > 0.0 { std.i64.MAX } else { std.i64.MIN }
+}

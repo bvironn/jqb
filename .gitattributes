@@ -3,3 +3,8 @@
 *.ico binary
 *.png binary
 *.woff2 binary
+
+# GitHub does not know Blood, so without this it would describe the project by its test files and scripts.
+*.jq linguist-detectable=false
+*.sh linguist-detectable=false
+tools/clang-static linguist-detectable=false

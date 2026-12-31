@@ -42,8 +42,8 @@ const MATH2: [str; 15] = [
     "scalbln", "jn", "yn",
 ]
 
-/// Functions jq names but its Windows build lacks, numbered after `MATH2`.
-const ABSENT: [(str, u64); 6] = [("exp10", 0), ("gamma", 0), ("significand", 0), ("lgamma_r", 0), ("drem", 2), ("scalb", 2)]
+/// Functions that some builds of jq name but lack, numbered after `MATH2`.
+const EXTRA: [(str, u64); 6] = [("exp10", 0), ("gamma", 0), ("significand", 0), ("lgamma_r", 0), ("drem", 2), ("scalb", 2)]
 pub fn native_id(name: str, arity: u64) -> u32 {
     for i in 0..NATIVES.len() {
         if NATIVES[i].1 == arity && NATIVES[i].0 == name { return i.to_u32() }
@@ -53,81 +53,44 @@ pub fn native_id(name: str, arity: u64) -> u32 {
     from += MATH.len()
     if arity == 2 { for i in 0..MATH2.len() { if MATH2[i] == name { return (from + i).to_u32() } } }
     from += MATH2.len()
-    for i in 0..ABSENT.len() { if ABSENT[i].1 == arity && ABSENT[i].0 == name { return (from + i).to_u32() } }
+    for i in 0..EXTRA.len() { if EXTRA[i].1 == arity && EXTRA[i].0 == name { return (from + i).to_u32() } }
     NONE
 }
 
-priv fn math(which: u64, x: f64) -> f64 needs { Crt } {
+priv fn math(which: u64, x: f64) -> f64 needs { jqb.platform.C } {
     match which {
-        0 => x.floor(), 1 => x.sqrt(), 2 => x.ceil(), 3 => x.round(), 4 => x.trunc(), 5 => x.abs(), 6 => Crt.exp(x),
-        7 => Crt.exp2(x), 8 => Crt.expm1(x), 9 => Crt.log(x), 10 => Crt.log2(x), 11 => Crt.log10(x), 12 => Crt.log1p(x),
-        13 => Crt.sin(x), 14 => Crt.cos(x), 15 => Crt.tan(x), 16 => Crt.asin(x), 17 => Crt.acos(x), 18 => Crt.atan(x),
-        19 => Crt.sinh(x), 20 => Crt.cosh(x), 21 => Crt.tanh(x), 22 => Crt.asinh(x), 23 => Crt.acosh(x), 24 => Crt.atanh(x),
-        25 => Crt.cbrt(x), 26 | 27 => x.round_ties_even(), 28 => Crt.logb(x), 29 => Crt.erf(x), 30 => Crt.erfc(x),
-        31 => log_gamma(x), 32 => Crt.tgamma(x), 33 => Crt.j0(x), 34 => Crt.j1(x), 35 => Crt.y0(x), _ => Crt.y1(x),
+        0 => x.floor(), 1 => x.sqrt(), 2 => x.ceil(), 3 => x.round(), 4 => x.trunc(), 5 => x.abs(), 6 => jqb.platform.C.exp(x),
+        7 => jqb.platform.C.exp2(x), 8 => jqb.platform.C.expm1(x), 9 => jqb.platform.C.log(x), 10 => jqb.platform.C.log2(x), 11 => jqb.platform.C.log10(x), 12 => jqb.platform.C.log1p(x),
+        13 => jqb.platform.C.sin(x), 14 => jqb.platform.C.cos(x), 15 => jqb.platform.C.tan(x), 16 => jqb.platform.C.asin(x), 17 => jqb.platform.C.acos(x), 18 => jqb.platform.C.atan(x),
+        19 => jqb.platform.C.sinh(x), 20 => jqb.platform.C.cosh(x), 21 => jqb.platform.C.tanh(x), 22 => jqb.platform.C.asinh(x), 23 => jqb.platform.C.acosh(x), 24 => jqb.platform.C.atanh(x),
+        25 => jqb.platform.C.cbrt(x), 26 | 27 => x.round_ties_even(), 28 => jqb.platform.C.logb(x), 29 => jqb.platform.C.erf(x), 30 => jqb.platform.C.erfc(x),
+        31 => jqb.platform.lgamma(x), 32 => jqb.platform.C.tgamma(x), 33 => jqb.platform.j0(x), 34 => jqb.platform.j1(x), 35 => jqb.platform.y0(x), _ => jqb.platform.y1(x),
     }
 }
 
-/// The logarithm of gamma as in the Cephes library, whose code jq's build carries; the C runtime
-/// rounds the last digits otherwise.
-priv fn log_gamma(x: f64) -> f64 needs { Crt } {
-    if x != x { return x }
-    if std.f64.is_infinite(x) { return std.f64.INFINITY }
-    if x < -34.0 {
-        let q = -x
-        let w = log_gamma(q)
-        let p = q.floor()
-        if p == q { return std.f64.INFINITY }
-        let z = q - p
-        if z > 0.5 {
-            p += 1.0
-            z = p - q
-        }
-        z = q * Crt.sin(3.141592653589793 * z)
-        return if z == 0.0 { std.f64.INFINITY } else { 1.1447298858494002 - Crt.log(z) - w }
-    }
-    if x < 13.0 {
-        let z: f64 = 1.0
-        let p: f64 = 0.0
-        let u = x
-        while u >= 3.0 {
-            p -= 1.0
-            u = x + p
-            z *= u
-        }
-        while u < 2.0 {
-            if u == 0.0 { return std.f64.INFINITY }
-            z /= u
-            p += 1.0
-            u = x + p
-        }
-        if u == 2.0 { return Crt.log(z.abs()) }
-        let y = x + (p - 2.0)
-        let over = polynomial(y, [-1378.2515256912086, -38801.631513463784, -331612.9927388712, -1162370.974927623, -1721737.0082083966, -853555.6642457654])
-        let under = polynomial(y, [1.0, -351.81570143652345, -17064.210665188115, -220528.59055385445, -1139334.4436798252, -2532523.0717758294, -2018891.4143353277])
-        return Crt.log(z.abs()) + y * over / under
-    }
-    if x > 2.556348e305 { return std.f64.INFINITY }
-    let q = (x - 0.5) * Crt.log(x) - x + 0.9189385332046728
-    if x > 1.0e8 { return q }
-    let p = 1.0 / (x * x)
-    if x >= 1000.0 { return q + ((0.0007936507936507937 * p - 0.002777777777777778) * p + 0.08333333333333333) / x }
-    q + polynomial(p, [0.0008116141674705085, -0.0005950619042843014, 0.0007936503404577169, -0.002777777777300997, 0.08333333333333319]) / x
-}
-
-priv fn polynomial(x: f64, terms: [f64]) -> f64 {
-    let v: f64 = 0.0
-    for t in terms { v = v * x + t }
-    v
-}
-
-priv fn math2(which: u64, x: f64, y: f64) -> f64 needs { Crt } {
+priv fn math2(which: u64, x: f64, y: f64) -> f64 needs { jqb.platform.C } {
     match which {
-        0 => Crt.pow(x, y), 1 => Crt.atan2(x, y), 2 => std.f64.min(x, y), 3 => std.f64.max(x, y), 4 => Crt.fmod(x, y),
-        5 => Crt.hypot(x, y), 6 => std.f64.copysign(x, y), 7 => Crt.fdim(x, y), 8 | 9 => Crt.nextafter(x, y),
-        10 => Crt.remainder(x, y), 11 | 12 => Crt.ldexp(x, c_int(y)), 13 => Crt.jn(c_int(x), y), _ => Crt.yn(c_int(x), y),
+        0 => jqb.platform.C.pow(x, y), 1 => jqb.platform.C.atan2(x, y), 2 => std.f64.min(x, y), 3 => std.f64.max(x, y), 4 => jqb.platform.C.fmod(x, y),
+        5 => jqb.platform.C.hypot(x, y), 6 => std.f64.copysign(x, y), 7 => jqb.platform.C.fdim(x, y), 8 | 9 => jqb.platform.C.nextafter(x, y),
+        10 => jqb.platform.C.remainder(x, y), 11 => jqb.platform.C.ldexp(x, jqb.platform.c_int(y)), 12 => jqb.platform.scalbln(x, y), 13 => jqb.platform.jn(x, y),
+        _ => jqb.platform.yn(x, y),
     }
 }
+
+/// The functions of `EXTRA`.
+priv fn Machine.extra_math(mut m: Machine, which: u64, v: jqb.json.Val, a: jqb.json.Val, b: jqb.json.Val) -> jqb.json.Val needs { jqb.platform.C } {
+    if which >= 4 {
+        let (x, y) = (m.h.f64_of(a), m.h.f64_of(b))
+        return number(if which == 4 { jqb.platform.C.remainder(x, y) } else { jqb.platform.scalb(x, y) })
+    }
+    let x = m.h.f64_of(v)
+    if which == 3 {
+        let (r, sign) = jqb.platform.lgamma_r(x)
+        return m.h.array_of([number(r), number(sign.to_f64())])
+    }
+    number(match which { 0 => jqb.platform.exp10(x), 1 => jqb.platform.gamma(x), _ => jqb.platform.significand(x) })
+}
+
 priv fn number(x: f64) -> jqb.json.Val { jqb.json.of_f64(x) }
 
 priv fn is_nan_value(h: jqb.json.Heap, v: jqb.json.Val) -> bool {
@@ -136,7 +99,7 @@ priv fn is_nan_value(h: jqb.json.Heap, v: jqb.json.Val) -> bool {
 }
 
 /// Runs native `id` on input `v` with arguments `a`, `b` and `c`.
-pub fn Machine.native(mut m: Machine, id: u32, v: jqb.json.Val, a: jqb.json.Val, b: jqb.json.Val, c: jqb.json.Val) -> jqb.json.Val needs { Crt, std.sys.Fs } {
+pub fn Machine.native(mut m: Machine, id: u32, v: jqb.json.Val, a: jqb.json.Val, b: jqb.json.Val, c: jqb.json.Val) -> jqb.json.Val needs { jqb.platform.C, std.sys.Fs } {
     let k = v.kind()
     if id.to_u64() >= NATIVES.len() {
         let which = id.to_u64() - NATIVES.len()
@@ -149,8 +112,12 @@ pub fn Machine.native(mut m: Machine, id: u32, v: jqb.json.Val, a: jqb.json.Val,
             for x in [a, b] { if x.kind() != jqb.json.NUMBER { return m.h.type_error(x, "number required") } }
             return number(math2(which, m.h.f64_of(a), m.h.f64_of(b)))
         }
-        let (name, arity) = ABSENT[which - MATH2.len()]
-        return m.h.fail_with("Error: $name/$arity not found at build time")
+        which -= MATH2.len()
+        let (name, arity) = EXTRA[which]
+        if !jqb.platform.has_extra_math() { return m.h.fail_with("Error: $name/$arity not found at build time") }
+        if arity == 0 && k != jqb.json.NUMBER { return m.h.type_error(v, "number required") }
+        if arity == 2 { for x in [a, b] { if x.kind() != jqb.json.NUMBER { return m.h.type_error(x, "number required") } } }
+        return m.extra_math(which, v, a, b)
     }
     match id {
         0 => {
@@ -313,7 +280,7 @@ pub fn Machine.native(mut m: Machine, id: u32, v: jqb.json.Val, a: jqb.json.Val,
             let x = m.h.f64_of(v)
             let e: i32 = 0
             let whole: f64 = 0.0
-            let part = if id == 62 { Crt.frexp(x, mut e) } else { Crt.modf(x, mut whole) }
+            let part = if id == 62 { jqb.platform.C.frexp(x, mut e) } else { jqb.platform.C.modf(x, mut whole) }
             m.h.array_of([number(part), number(if id == 62 { e.to_f64() } else { whole })])
         },
         64 => m.module_metadata(v),
@@ -466,7 +433,7 @@ priv fn Machine.sorted(mut m: Machine, v: jqb.json.Val, keys: jqb.json.Val, mode
         // Only NaN sorts before what sorts before it. Then the order depends on jq's algorithm.
         if m.h.compare(m.h.cells[keys.bits + order[i]], m.h.cells[keys.bits + order[i - 1]], 0) < 0 {
             for k in 0..order.len() { order[k] = k }
-            m.sort_as_crt(mut order, keys.bits)
+            jqb.platform.sort_like_c(mut order) { (x: u64, y: u64) -> i64 => m.before(keys.bits, x, y) }
             break
         }
     }
@@ -498,71 +465,6 @@ priv fn Machine.sorted(mut m: Machine, v: jqb.json.Val, keys: jqb.json.Val, mode
 priv fn Machine.before(m: Machine, keys: u64, x: u64, y: u64) -> i64 {
     let r = m.h.compare(m.h.cells[keys + x], m.h.cells[keys + y], 0)
     if r != 0 { r } else { x.to_i64() - y.to_i64() }
-}
-
-/// Sorts key positions with the steps of the C runtime's `qsort`, for keys without a real order.
-priv fn Machine.sort_as_crt(m: Machine, mut d: Vec<u64>, keys: u64) {
-    let work: Vec<(i64, i64)> = [(0, d.len().to_i64() - 1)]
-    while work.len() > 0 {
-        let (low, high) = work[work.len() - 1]
-        work.truncate(work.len() - 1)
-        let size = high - low + 1
-        if size <= 8 {
-            while high > low {
-                let most = low
-                for p in low + 1..high + 1 { if m.before(keys, d[p.to_u64()], d[most.to_u64()]) > 0 { most = p } }
-                exchange(mut d, most, high)
-                high -= 1
-            }
-            continue
-        }
-        let mid = low + size / 2
-        if m.before(keys, d[low.to_u64()], d[mid.to_u64()]) > 0 { exchange(mut d, low, mid) }
-        if m.before(keys, d[low.to_u64()], d[high.to_u64()]) > 0 { exchange(mut d, low, high) }
-        if m.before(keys, d[mid.to_u64()], d[high.to_u64()]) > 0 { exchange(mut d, mid, high) }
-        let left = low
-        let right = high
-        loop {
-            if mid > left {
-                left += 1
-                while left < mid && m.before(keys, d[left.to_u64()], d[mid.to_u64()]) <= 0 { left += 1 }
-            }
-            if mid <= left {
-                left += 1
-                while left <= high && m.before(keys, d[left.to_u64()], d[mid.to_u64()]) <= 0 { left += 1 }
-            }
-            right -= 1
-            while right > mid && m.before(keys, d[right.to_u64()], d[mid.to_u64()]) > 0 { right -= 1 }
-            if right < left { break }
-            exchange(mut d, left, right)
-            if mid == right { mid = left }
-        }
-        right += 1
-        if mid < right {
-            right -= 1
-            while right > mid && m.before(keys, d[right.to_u64()], d[mid.to_u64()]) == 0 { right -= 1 }
-        }
-        if mid >= right {
-            right -= 1
-            while right > low && m.before(keys, d[right.to_u64()], d[mid.to_u64()]) == 0 { right -= 1 }
-        }
-        // The smaller part goes first, so it is pushed last.
-        let first = (low, right)
-        let second = (left, high)
-        if right - low >= high - left {
-            if low < right { work.push(first) }
-            if left < high { work.push(second) }
-        } else {
-            if left < high { work.push(second) }
-            if low < right { work.push(first) }
-        }
-    }
-}
-
-priv fn exchange(mut d: Vec<u64>, i: i64, k: i64) {
-    let x = d[i.to_u64()]
-    d[i.to_u64()] = d[k.to_u64()]
-    d[k.to_u64()] = x
 }
 
 priv fn Machine.extreme(mut m: Machine, v: jqb.json.Val, keys: jqb.json.Val, least: bool) -> jqb.json.Val {

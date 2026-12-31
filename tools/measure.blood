@@ -1,0 +1,128 @@
+/// Time and peak memory of a program, asked of each system in its own way.
+namespace jqb.bench
+
+@repr(C)
+priv struct Startup {
+    pub size: u32, pub pad: u32, pub reserved: u64, pub desktop: u64, pub title: u64, pub x: u32, pub y: u32, pub width: u32, pub height: u32,
+    pub columns: u32, pub rows: u32, pub fill: u32, pub flags: u32, pub show: u16, pub extra: u16, pub pad2: u32, pub extra_data: u64,
+    pub input: u64, pub output: u64, pub error: u64,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Started { pub process: u64, pub thread: u64, pub process_id: u32, pub thread_id: u32 }
+
+/// `SECURITY_ATTRIBUTES`
+@repr(C)
+@derive(Copy)
+priv struct Security { pub size: u32, pub pad: u32, pub descriptor: u64, pub inherit: i32, pub pad2: u32 }
+
+/// `PROCESS_MEMORY_COUNTERS`
+@repr(C)
+priv struct Memory {
+    pub size: u32, pub faults: u32, pub peak: u64, pub working: u64, pub a: u64, pub b: u64, pub c: u64, pub d: u64, pub e: u64, pub peak_commit: u64,
+}
+
+pub extern service Windows {
+    @target(os: "windows")
+    fn create_process(
+        name: u64, @ptr mut command: [u8], process: u64, thread: u64, inherit: i32, flags: u32, env: u64, dir: u64, startup: Startup, mut started: Started,
+    ) -> i32 = "CreateProcessA"
+    @target(os: "windows")
+    fn create_file(@ptr path: [u8], access: u32, share: u32, security: Security, how: u32, flags: u32, template: u64) -> u64 = "CreateFileA"
+    @target(os: "windows")
+    fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows")
+    fn exit_code(handle: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    @target(os: "windows")
+    fn memory(handle: u64, mut info: Memory, size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    @target(os: "windows")
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows")
+    fn counter(mut ticks: i64) -> i32 = "QueryPerformanceCounter"
+    @target(os: "windows")
+    fn frequency(mut ticks: i64) -> i32 = "QueryPerformanceFrequency"
+}
+
+priv fn zero_ended(text: str) -> Vec<u8> {
+    let d = std.bytes.of_str(text)
+    d.push(0)
+    d
+}
+
+/// Appends an argument quoted the way the C runtime reads it back.
+priv fn push_argument(mut line: str, a: str) {
+    line.push(" \"")
+    let slashes: u64 = 0
+    for c in a.chars() {
+        if c == '\\' {
+            slashes += 1
+            continue
+        }
+        for _ in 0..(if c == '"' { 2 * slashes + 1 } else { slashes }) { line.push("\\") }
+        slashes = 0
+        line.push_char(c)
+    }
+    for _ in 0..2 * slashes { line.push("\\") }
+    line.push("\"")
+}
+
+/// Runs a program to its end, with its output in the file `output`: nanoseconds and peak bytes, or `.None`
+/// when it fails.
+pub fn measure(program: str, args: Vec<str>, output: str) -> Option<(u64, u64)> needs { Windows, std.sys.Process } {
+    if !(std.os.target() is .Windows) { return try { measure_unix(program, args, output)? } catch { std.sys.IoError { .. } => .None, std.os.Errno { .. } => .None } }
+    let line = "\"$program\""
+    for a in args { push_argument(mut line, a) }
+    let security = Security { size: 24, pad: 0, descriptor: 0, inherit: 1, pad2: 0 }
+    let null = Windows.create_file(zero_ended("NUL"), 0xc0000000, 3, security, 3, 0, 0)
+    // `GENERIC_WRITE`, `CREATE_ALWAYS`
+    let file = Windows.create_file(zero_ended(output), 0x40000000, 3, security, 2, 0, 0)
+    let measured = measure_windows(line, null, file)
+    let _ = Windows.close(file)
+    let _ = Windows.close(null)
+    measured
+}
+
+priv fn measure_unix(program: str, args: Vec<str>, output: str) -> Option<(u64, u64)> needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    let c = std.sys.command(program)
+    for a in args { c.args.push(a.clone()) }
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: output.clone() }, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    let from = std.perf.now_ns()
+    let child = std.sys.spawn_io(c, how)?
+    let pid = match std.sys.IoChild.detach(move child) {
+        .Ok(p) => p,
+        .Err { error: std.sys.IoDetachError { child: left, .. } } => {
+            left.abort()
+            return .None
+        },
+    }
+    let (status, usage) = std.perf.wait4_rusage(pid.to_i32())?
+    let to = std.perf.now_ns()
+    if !(status == std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some((to - from, usage.peak_rss_bytes.unwrap_or(0)))
+}
+
+priv fn measure_windows(line: str, null: u64, output: u64) -> Option<(u64, u64)> needs { Windows } {
+    let startup = Startup {
+        size: 104, pad: 0, reserved: 0, desktop: 0, title: 0, x: 0, y: 0, width: 0, height: 0, columns: 0, rows: 0, fill: 0, flags: 0x100, show: 0, extra: 0,
+        pad2: 0, extra_data: 0, input: null, output, error: null,
+    }
+    let started = Started { process: 0, thread: 0, process_id: 0, thread_id: 0 }
+    let command = zero_ended(line)
+    let from: i64 = 0
+    let to: i64 = 0
+    let rate: i64 = 1
+    let _ = Windows.frequency(mut rate)
+    let _ = Windows.counter(mut from)
+    if Windows.create_process(0, mut command, 0, 0, 1, 0, 0, 0, startup, mut started) == 0 { return .None }
+    let _ = Windows.wait(started.process, 4294967295)
+    let _ = Windows.counter(mut to)
+    let code: u32 = 1
+    let _ = Windows.exit_code(started.process, mut code)
+    let info = Memory { size: 72, faults: 0, peak: 0, working: 0, a: 0, b: 0, c: 0, d: 0, e: 0, peak_commit: 0 }
+    let _ = Windows.memory(started.process, mut info, 72)
+    let _ = Windows.close(started.thread)
+    let _ = Windows.close(started.process)
+    if code != 0 { return .None }
+    .Some((((to - from).to_f64() / rate.to_f64() * 1e9).to_u64(), info.peak))
+}

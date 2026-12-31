@@ -9,8 +9,6 @@ namespace jqb
 priv const LEAST_FILE: i64 = 4194304
 priv const PIECE: u64 = 1048576
 priv const MOST_THREADS: u64 = 16
-/// `_O_BINARY`
-priv const OPEN_BINARY: i32 = 0x8000
 
 /// What one thread made of its piece.
 priv struct Part {
@@ -31,18 +29,22 @@ priv struct Batches {
 }
 
 /// Reads until the batch holds `want` bytes or the file ends.
-priv fn Batches.fill(mut b: Batches, want: u64) needs { filter.Crt } {
+priv fn Batches.fill(mut b: Batches, want: u64) needs { platform.C } {
     let size: u64 = 262144
     let buffer = Vec.filled<u8>(size, 0)
     while !b.ended && b.text.len() < want {
-        let got = filter.Crt.read(b.file, mut buffer, size.to_u32())
-        if got <= 0 {
+        let got = platform.read(b.file, mut buffer).unwrap_or(0)
+        if got == 0 {
             if b.held { b.text.push_byte('\r') }
             b.held = false
             b.ended = true
             return
         }
-        let d = buffer.view_range(0, got.to_u64())
+        let d = buffer.view_range(0, got)
+        if !platform.text_mode() {
+            b.text.push_bytes(d)
+            continue
+        }
         if b.held && d[0] != '\n' { b.text.push_byte('\r') }
         b.held = false
         if std.bytes.find_byte(d, 0, d.len(), 0x1a) < d.len() {
@@ -51,7 +53,7 @@ priv fn Batches.fill(mut b: Batches, want: u64) needs { filter.Crt } {
             b.held = true
             d = d[0..d.len() - 1]
         }
-        filter.append_text_mode(mut b.text, d)
+        platform.append_text(mut b.text, d)
     }
 }
 
@@ -88,7 +90,7 @@ priv fn has_lines(c: Cli, d: [u8]) -> bool {
 }
 
 /// Runs the program on every value of `text`, which `lines` lines come before.
-priv fn run_piece(model: filter.Machine, c: Cli, text: [u8], lines: u64) -> Part needs { filter.Crt, std.sys.Fs, std.sys.Stdio } {
+priv fn run_piece(model: filter.Machine, c: Cli, text: [u8], lines: u64) -> Part needs { platform.C, std.sys.Fs, std.sys.Stdio } {
     let m = model.clone()
     let start = m.h.text.len()
     m.h.text.push_bytes(text)
@@ -120,16 +122,14 @@ pub struct Progress {
 }
 
 /// Runs as much of the only input file as possible in several threads. Leaves the rest in `m.input`.
-priv fn run_parallel(mut m: filter.Machine, c: Cli, threads: u64) -> Progress needs { filter.Crt, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_parallel(mut m: filter.Machine, c: Cli, threads: u64) -> Progress needs { platform.C, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let progress = Progress { status: NO_OUTPUT, last: .None, done: false }
     let width = std.num.min(std.tasks.Tasks.width(), std.num.min(threads, MOST_THREADS))
     if width < 2 { return progress }
-    let path = c.files[0].clone()
-    path.push("\0")
-    let file = filter.Crt.open(std.bytes.of_str(path), OPEN_BINARY)
-    if file < 0 { return progress }
-    if filter.Crt.file_size(file) < LEAST_FILE {
-        let _ = filter.Crt.close(file)
+    if !platform.rereadable(c.paths[0]) { return progress }
+    let .Ok(file) = platform.open(c.paths[0]) else { return progress }
+    if platform.file_size(file) < LEAST_FILE {
+        platform.close(file)
         return progress
     }
     let b = Batches { file, text: std.bytes.Bytes.with_capacity(width * PIECE + PIECE), held: false, ended: false }
@@ -178,7 +178,7 @@ priv fn run_parallel(mut m: filter.Machine, c: Cli, threads: u64) -> Progress ne
             return progress
         }
         if b.ended {
-            let _ = filter.Crt.close(file)
+            platform.close(file)
             progress.done = true
             return progress
         }
